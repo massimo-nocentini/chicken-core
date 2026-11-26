@@ -631,6 +631,32 @@ async function runBrowser(name) {
     assert(t.includes(',js') && t.includes('(import js)'), 'hints: ' + t);
   });
 
+  // (what index.html had before engine-page.js gave it)
+  await check(P + 'REPL: engine-page.js gives the console its ids, placeholder and hints, and ChickenPage its engine', async () => {
+    const r = await page.evaluate(() => {
+      const E = window.ChickenEnginePage, tab = document.getElementById(E.ids.consoleTab);
+      const panel = document.getElementById(E.ids.consolePanel);
+      return { same: ChickenPage.engine === E && WasmWeb.plugin === E,
+               ids: [tab.id, tab.getAttribute('aria-controls'), panel.id, panel.getAttribute('aria-labelledby'),
+                     document.querySelector('[role="tab"]').id],
+               placeholder: document.getElementById('line').placeholder,
+               hints: panel.querySelector('.hints').innerHTML,
+               keys: Object.keys(localStorage).filter(k => !k.startsWith(E.storagePrefix)) };
+    });
+    assert(r.same, 'the engine');
+    assert(r.ids.join() === 'tab-repl,panel-repl,panel-repl,tab-repl,tab-repl', 'ids: ' + r.ids);
+    assert(r.placeholder === 'Type an expression', 'placeholder: ' + r.placeholder);
+    const HINTS = '<kbd>Enter</kbd> evaluates, <kbd>Shift</kbd>+<kbd>Enter</kbd> adds a line, <kbd>Esc</kbd> or ' +
+      '<kbd>Ctrl</kbd>+<kbd>C</kbd> stops (a lazy stream being printed too: <kbd>Enter</kbd> on an empty ' +
+      'line pauses it, then gets its next element), <kbd>Ctrl</kbd>+<kbd>D</kbd> ends input, ' +
+      '<kbd>↑</kbd>/<kbd>↓</kbd> recall history. Uploaded files load with <code>,l name</code>. ' +
+      '<code>(import js)</code> calls the worker\'s JavaScript, as in <code>(js-call (js-global "Math.max") ' +
+      '1 2)</code>; <code>,js 1 + 2</code> evaluates a line of JavaScript. <kbd>Ctrl</kbd>+<kbd>S</kbd> ' +
+      'saves the session in this browser (Saved).';
+    assert(r.hints === HINTS, 'hints: ' + r.hints);
+    assert(!r.keys.length, 'storage keys of another prefix: ' + r.keys);
+  });
+
   await check(P + 'REPL: straighten quotes leaves ,js alone', async () => {
     const quotes = async on => {
       await page.click('#settings-btn');

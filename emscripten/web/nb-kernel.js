@@ -30,8 +30,11 @@
  *   const k = ChickenNotebookKernel.create({
  *     createWorker,   () => Worker-like (postMessage, terminate, onmessage, onerror)
  *     getModule,      () => Promise<WebAssembly.Module> (optional)
- *     args,           () => the settings' csi arguments (filtered by kernelArgs)
- *     csirc,          () => text for ~/.csirc, or null
+ *     init,           () => the engine's fields of the worker's init
+ *                     message: for csi, {args, csirc} (engine-page.js's
+ *                     kernel.initFields: the settings' csi arguments
+ *                     the kernel can use, and the text for ~/.csirc or
+ *                     null)
  *     files,          () => [{path, data}] written before the kernel starts
  *     sliceMs,        () => time slice in ms (optional)
  *     watchdogMs,     a Stop not answered for this long kills the kernel (3000)
@@ -42,8 +45,9 @@
  *     onCell(cellId, ev), onState(state, info), onLog(kind, text) });
  *
  * The kernel is a csi of its own, "csi -n -e (##webnb#kernel)" (see
- * webnb.scm), started lazily, one cell at a time: run() queues, and the
- * next cell is sent only after the kernel reported "done" for the last.
+ * webnb.scm; init gives the arguments), started lazily, one cell at a
+ * time: run() queues, and the next cell is sent only after the kernel
+ * reported "done" for the last.
  * run(cellId, source, lang) runs a JavaScript cell when lang is 'js'
  * (in the kernel's worker: webjs.scm), a Scheme one otherwise;
  * runMany(cells) takes {cellId, source, lang} each.
@@ -119,25 +123,6 @@
   // after input, how long the stdin box waits for the kernel to read again
   const INPUT_HIDE_MS = 250;
 
-  // csi options that make sense for the kernel: an option of the list
-  // ARG takes an argument (one that does not look like an option)
-  const ARG = new Set(['-R', '-require-extension', '-I', '-include-path', '-K', '-keyword-style',
-                       '-D', '-feature', '-no-feature']);
-  const FLAG = new Set(['-w', '-no-warnings', '-i', '-case-insensitive', '-r7rs-syntax',
-                        '-no-parentheses-synonyms']);
-
-  function kernelArgs(s) {
-    const a = String(s == null ? '' : s).split(/\s+/).filter(Boolean);
-    const runtime = [], kept = [];
-    for (let i = 0; i < a.length; i++) {
-      const x = a[i];
-      if (x.startsWith('-:')) runtime.push(x);
-      else if (ARG.has(x)) {
-        if (i + 1 < a.length && !a[i + 1].startsWith('-')) kept.push(x, a[++i]);
-      } else if (FLAG.has(x)) kept.push(x);
-    }
-    return [...runtime, ...kept, '-n', '-e', '(##webnb#kernel)'];
-  }
 
   const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
   const reasonOf = e => String((e && (e.reason || e.message)) || e || 'unknown error');
@@ -257,9 +242,9 @@
             const why = reasonOf(e);
             if (ready) gone('crashed', why); else unavailable(why);
           };
-          worker.postMessage({ type: 'init', args: kernelArgs(get(o.args, '')),
-                               csirc: get(o.csirc, null), files: get(o.files, []),
-                               sliceMs: get(o.sliceMs, undefined), wasmModule });
+          worker.postMessage(Object.assign({}, get(o.init, null), {
+            type: 'init', files: get(o.files, []), sliceMs: get(o.sliceMs, undefined), wasmModule,
+          }));
         })
         .catch(e => { if (g === gen) unavailable(reasonOf(e)); });
       return p;
@@ -639,5 +624,5 @@
     return api;
   }
 
-  return { create, kernelArgs, LAZY_NEXT, LAZY_GO, LAZY_PAUSE };
+  return { create, LAZY_NEXT, LAZY_GO, LAZY_PAUSE };
 });

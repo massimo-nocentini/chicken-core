@@ -71,8 +71,9 @@ Using it
 Files
   index.html, repl.js, repl-worker.js, repl-driver.js, js-lexer.js,
   states.js, notebook.js, notebook-lib.js, percent-format.js,
-  lang-scheme.js, lang-js.js, nb-kernel.js, session-store.js,
-  sessions.js, packages.js, package-check.js       the page
+  lang-scheme.js, lang-js.js, engine-page.js, nb-kernel.js,
+  session-store.js, sessions.js, packages.js, package-check.js
+                                  the page
   chicken-repl.js / .wasm         csi (+ all core libraries and import files);
                                   it loads compiled extensions (.so)
   chicken-compiler.js / .wasm     the chicken compiler (Compile to C tab)

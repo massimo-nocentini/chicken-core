@@ -434,7 +434,7 @@
     }
     const go = () => {
       if (dlg.open) dlg.close();
-      P.selectTab(k === 'console' ? 'tab-repl' : 'tab-notebook');
+      P.selectTab(k === 'console' ? P.engine.ids.consoleTab : 'tab-notebook');
       try { p.apply(meta, checked, { replay: $('saves-replay').checked }); }
       catch (e) {
         console.warn('saved states: opening failed:', e);

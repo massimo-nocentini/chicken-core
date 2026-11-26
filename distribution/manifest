@@ -340,6 +340,7 @@ emscripten/web/notebook-lib.js
 emscripten/web/percent-format.js
 emscripten/web/lang-scheme.js
 emscripten/web/lang-js.js
+emscripten/web/engine-page.js
 emscripten/web/session-store.js
 emscripten/web/sessions.js
 emscripten/deploy/README.txt

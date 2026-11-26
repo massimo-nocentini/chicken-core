@@ -30,17 +30,21 @@
   both.  The Notebook tab (notebook.js, with notebook-lib.js, the
   languages of its cells lang-scheme.js, with percent-format.js for .scm
   files, and lang-js.js, with js-lexer.js, and the kernel client
-  nb-kernel.js) runs a second csi worker of its own.
+  nb-kernel.js) runs a second csi worker of its own.  engine-page.js,
+  loaded before repl.js, is what both know of csi: its prompt, its
+  arguments and .csirc, and the names, texts and ids that are CHICKEN's.
   session-store.js and sessions.js keep named saves of the console and
   of notebooks in the browser's IndexedDB; packages.js (with
   package-check.js) loads packages of compiled extensions.  states.js,
   loaded first, has the numbers the page, the workers and csi agree on
-  (PROTOCOL.md describes their messages).  The build rule replaces the BUILD placeholder (in the
-  chicken-build meta tag and the URLs below) with a build id, which the
-  page passes as ?v= on every script, worker and .wasm URL, and the ARCH,
-  EH and BUILDS ones with the builds the page has (WASM_WEB_ARCHS), of
-  which repl.js picks one.  No external resources: it
-  must be served over plain HTTP (make wasm-serve), not from file://. -->
+  (PROTOCOL.md describes their messages).  The build rule replaces the
+  BUILD placeholder (in the chicken-build meta tag and the URLs below)
+  with a build id, which the page passes as ?v= on every script, worker
+  and .wasm URL; the ARCH, EH and BUILDS ones with the builds the page
+  has (WASM_WEB_ARCHS), of which repl.js picks one; and CONSOLE_TAB_ID
+  and CONSOLE_PANEL_ID with the ids of the console's tab and panel,
+  engine-page.js's.  No external resources: it must be served over
+  plain HTTP (make wasm-serve), not from file://. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1027,7 +1031,7 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; padding-to
 
   <div class="bar">
     <div role="tablist" aria-label="Views">
-      <button role="tab" id="tab-repl" aria-controls="panel-repl" aria-selected="true">REPL</button>
+      <button role="tab" id="@CONSOLE_TAB_ID@" aria-controls="@CONSOLE_PANEL_ID@" aria-selected="true">REPL</button>
       <button role="tab" id="tab-notebook" aria-controls="panel-notebook" aria-selected="false" tabindex="-1">Notebook</button>
       <button role="tab" id="tab-compile" aria-controls="panel-compile" aria-selected="false" tabindex="-1">Compile to C</button>
     </div>
@@ -1102,7 +1106,7 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; padding-to
   </div>
 
   <main>
-    <section class="panel" id="panel-repl" role="tabpanel" aria-labelledby="tab-repl">
+    <section class="panel" id="@CONSOLE_PANEL_ID@" role="tabpanel" aria-labelledby="@CONSOLE_TAB_ID@">
       <div class="console" id="console">
         <pre id="term" role="log" aria-label="REPL output" tabindex="0"><span class="loading">Loading the interpreter…</span></pre>
         <div class="notice" id="notice" hidden>
@@ -1112,13 +1116,13 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; padding-to
         <form class="entry" id="entry" autocomplete="off">
           <span class="caret" aria-hidden="true">›</span>
           <label for="line" class="sr-only">Scheme input</label>
-          <textarea id="line" rows="1" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="Type an expression" disabled></textarea>
+          <textarea id="line" rows="1" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="send" disabled></textarea>
           <button class="btn ghost hist" id="hist-up" type="button" aria-label="Previous input">↑</button>
           <button class="btn ghost hist" id="hist-down" type="button" aria-label="Next input">↓</button>
           <button class="btn primary" id="send" type="submit" disabled>Run</button>
         </form>
       </div>
-      <p class="hints"><kbd>Enter</kbd> evaluates, <kbd>Shift</kbd>+<kbd>Enter</kbd> adds a line, <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> stops (a lazy stream being printed too: <kbd>Enter</kbd> on an empty line pauses it, then gets its next element), <kbd>Ctrl</kbd>+<kbd>D</kbd> ends input, <kbd>↑</kbd>/<kbd>↓</kbd> recall history. Uploaded files load with <code>,l name</code>. <code>(import js)</code> calls the worker's JavaScript, as in <code>(js-call (js-global "Math.max") 1 2)</code>; <code>,js 1 + 2</code> evaluates a line of JavaScript. <kbd>Ctrl</kbd>+<kbd>S</kbd> saves the session in this browser (Saved).</p>
+      <p class="hints"></p>
     </section>
 
     <section class="panel" id="panel-notebook" role="tabpanel" aria-labelledby="tab-notebook" hidden>
@@ -1359,12 +1363,13 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; padding-to
 <script src="session-store.js?v=@BUILD@"></script>
 <script src="package-check.js?v=@BUILD@"></script>
 <script src="packages.js?v=@BUILD@"></script>
-<script src="repl.js?v=@BUILD@"></script>
 <script src="js-lexer.js?v=@BUILD@"></script>
 <script src="notebook-lib.js?v=@BUILD@"></script>
 <script src="percent-format.js?v=@BUILD@"></script>
 <script src="lang-scheme.js?v=@BUILD@"></script>
 <script src="lang-js.js?v=@BUILD@"></script>
+<script src="engine-page.js?v=@BUILD@"></script>
+<script src="repl.js?v=@BUILD@"></script>
 <script src="nb-kernel.js?v=@BUILD@"></script>
 <script src="notebook.js?v=@BUILD@"></script>
 <script src="sessions.js?v=@BUILD@"></script>

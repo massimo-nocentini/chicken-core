@@ -37,7 +37,7 @@
  *   highlight(text) -> [[kind, text]]     the colors of a cell
  *   balance(text) -> {depth, ok, stray, mismatch, open}
  *   balanceText(text) -> '' or what is not balanced, '1 unclosed bracket'
- *   quotes false                          its quotes are its own: a ’ in a
+ *   straightenQuotes null                 its quotes are its own: a ’ in a
  *                                           string stays one */
 
 (function (root, factory) {
@@ -65,5 +65,5 @@
   }
 
   return { id: 'js', label: 'JavaScript', short: 'JS', fence: /^(?:js|javascript|mjs)$/i, syn: 'js',
-           highlight, balance, balanceText, quotes: false };
+           highlight, balance, balanceText, straightenQuotes: null };
 });

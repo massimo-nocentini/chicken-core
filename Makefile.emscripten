@@ -533,8 +533,12 @@ WEB_DIR = web
 WASM_WEB_LDFLAGS = $(WASM_COMMON_LDFLAGS) -sENVIRONMENT=web,worker,node \
   -sMODULARIZE=1 -sFORCE_FILESYSTEM=1 --embed-file $(WASM_REPO)@$(EGGDIR) $(WASM_EGG_WEB_EMBED)
 WEB_ASSETS = repl.js repl-driver.js repl-worker.js js-lexer.js states.js compiler-worker.js nb-kernel.js \
-  notebook.js notebook-lib.js percent-format.js lang-scheme.js lang-js.js session-store.js sessions.js \
-  package-check.js packages.js chicken.png
+  notebook.js notebook-lib.js percent-format.js lang-scheme.js lang-js.js engine-page.js session-store.js \
+  sessions.js package-check.js packages.js chicken.png
+# the ids of the console's tab and panel in the page: engine-page.js's
+# ids, as notebook-harness.js checks
+WEB_CONSOLE_TAB_ID = tab-repl
+WEB_CONSOLE_PANEL_ID = panel-repl
 WEB_MODULES = chicken-repl.js chicken-repl.wasm chicken-compiler.js chicken-compiler.wasm
 
 # On wasm64 JS sees pointers as BigInt; SIGNATURE_CONVERSIONS makes
@@ -620,8 +624,9 @@ endif
 # for its own modules; @BUILDS@ lists every architecture it has,
 # WASM_ARCH's first, with its exception handling and, with WASM_DYLINK,
 # its ABI (wasm-abi): "ARCH:EH:ABI" each.  @CONNECT@ completes the page's
-# connect-src (WASM_WEB_PACKAGE_ORIGINS).  The directories of
-# architectures no longer listed go.  The page passes @BUILD@ as ?v= on
+# connect-src (WASM_WEB_PACKAGE_ORIGINS).  @CONSOLE_TAB_ID@ and
+# @CONSOLE_PANEL_ID@ are the ids of the console's tab and panel.  The
+# directories of architectures no longer listed go.  The page passes @BUILD@ as ?v= on
 # every URL it loads, so browsers never mix cached files of two builds:
 # the build id alone would not change between rebuilds of an uncommitted
 # tree, hence the checksum, over the modules of every architecture.
@@ -636,7 +641,8 @@ $(WEB_DIR)/index.html: index.html buildid $(WASM_WEB_CONFIG) \
 	  b="$(WASM_ARCH):$(WASM_EH)$(if $(WASM_ABI),:$$(cat $(WASM_ABI)))"; \
 	  $(foreach a,$(WASM_WEB_OTHER),b="$$b $a:$(WASM_DEFAULT_EH_$a)$(if $(WASM_ABI),:$$(cat arch-$a/$(WASM_ABI)))";) \
 	  sed -e "s/@BUILD@/$$v/g" -e "s/@ARCH@/$(WASM_ARCH)/g" -e "s/@EH@/$(WASM_EH)/g" \
-	    -e "s/@BUILDS@/$$b/g" -e "s|@CONNECT@|$(strip $(WASM_WEB_PACKAGE_ORIGINS))|g" $< >$@
+	    -e "s/@BUILDS@/$$b/g" -e "s|@CONNECT@|$(strip $(WASM_WEB_PACKAGE_ORIGINS))|g" \
+	    -e "s/@CONSOLE_TAB_ID@/$(WEB_CONSOLE_TAB_ID)/g" -e "s/@CONSOLE_PANEL_ID@/$(WEB_CONSOLE_PANEL_ID)/g" $< >$@
 
 # SDK: compile user programs (translated by a host chicken) to wasm
 

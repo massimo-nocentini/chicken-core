@@ -28,7 +28,9 @@
  * (repl-worker.js, see there for the message protocol) and the compiler
  * worker (compiler-worker.js), renders output, and handles input,
  * history, Stop, uploads and settings.  No dependencies but states.js
- * (the run states and lazy commands), loaded before it.
+ * (the run states and lazy commands) and engine-page.js (what it knows
+ * of csi: its prompt, its arguments and .csirc, the page's names and
+ * texts), loaded before it.
  *
  * - The .wasm is compiled once here and handed to every csi worker, so
  *   Restart only instantiates.
@@ -53,8 +55,9 @@
  *   supports (or the one ?arch= or the Settings ask for), and every
  *   worker loads that one's modules (see "the build" below).
  * - window.ChickenPage gives the Notebook tab (notebook.js) the settings,
- *   the storage, the compiled .wasm and the uploads; the page sends it
- *   "chicken:tab" and "chicken:settings" events.
+ *   the storage, the compiled .wasm, the uploads and the engine; the
+ *   page sends it "ID:tab" and "ID:settings" events, ID the engine's
+ *   ("chicken").
  * - Packages of compiled extensions (packages.js) are loaded and checked
  *   once in the page; every csi worker gets their files at its start
  *   (after those being loaded are), and a running one those loaded
@@ -71,6 +74,8 @@
   // the worker's states, and the commands of its lazy messages
   const { RUNNING, WAITING, BUSY, EXITED, SLEEPING, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } =
     window.ChickenWebStates;
+  // the engine: csi (engine-page.js)
+  const E = window.ChickenEnginePage;
   const TERM_LINES = 20000;             // terminal scrollback cap,
   const TERM_CHARS = 2000000;           // also for output without newlines
   const HISTORY_MAX = 500;
@@ -78,34 +83,46 @@
   const HOME = '/home/web_user/';
   // how long an interpreter starting waits for the packages being loaded
   const PACKAGE_WAIT_MS = 8000;
-  const PROMPT_END = /#;(?:[^\s>]*:)?\d+> $/;    // "#;3> ", in a module "#;m:3> " (csi.scm)
+  const PROMPT_END = E.console.promptEnd;         // "#;3> ", in a module "#;m:3> " (csi.scm)
 
-  const meta = name => (document.querySelector('meta[name="' + name + '"]') || {}).content || '';
-  const BUILD = meta('chicken-build');
+  // the meta tags of the page, without the engine's prefix ("chicken-")
+  const meta = name => (document.querySelector('meta[name="' + E.metaPrefix + name + '"]') || {}).content || '';
+  const BUILD = meta('build');
   const Q = BUILD && BUILD.indexOf('@') < 0 ? '?v=' + encodeURIComponent(BUILD) : '';
   const $ = id => document.getElementById(id);
   const term = $('term'), line = $('line'), statusPill = $('status'), statusText = $('status-text');
+  const consoleTab = $(E.ids.consoleTab), consolePanel = $(E.ids.consolePanel);
+
+  // the engine's texts of the input line: its placeholder, and the hints
+  // under it ([key] a key, `text` code)
+  line.placeholder = E.brand.placeholder;
+  consolePanel.querySelector('.hints').replaceChildren(...E.brand.hints.split(/(\[[^\]\n]+\]|`[^`\n]+`)/).map((p, i) => {
+    if (!(i % 2)) return p;
+    const el = document.createElement(p[0] === '[' ? 'kbd' : 'code');
+    el.textContent = p.slice(1, -1);
+    return el;
+  }).filter(p => p !== ''));
 
   // ---- storage (may be unavailable: private mode, blocked site data)
 
   const store = {
     // whether settings persist (not with blocked site data, say)
     works: (() => {
-      try { localStorage.setItem('chicken-repl.?', '1'); localStorage.removeItem('chicken-repl.?'); return true; }
+      try { localStorage.setItem(E.storagePrefix + '?', '1'); localStorage.removeItem(E.storagePrefix + '?'); return true; }
       catch (e) { return false; }
     })(),
     get(k, d) {
-      try { const v = localStorage.getItem('chicken-repl.' + k); return v === null ? d : v; }
+      try { const v = localStorage.getItem(E.storagePrefix + k); return v === null ? d : v; }
       catch (e) { return d; }
     },
     set(k, v) {                         // whether it was stored
-      try { localStorage.setItem('chicken-repl.' + k, v); return true; } catch (e) { return false; }
+      try { localStorage.setItem(E.storagePrefix + k, v); return true; } catch (e) { return false; }
     },
   };
   const touch = matchMedia('(pointer: coarse)').matches;
+  // the engine's (E.settings: .csirc and csi's arguments), then the page's
   const settings = {
-    csirc: store.get('csirc', ''),
-    args: store.get('args', ''),
+    ...Object.fromEntries(E.settings.map(f => [f.id, store.get(f.id, f.def)])),
     sliceMs: Number(store.get('sliceMs', '50')) || 50,
     quotes: store.get('quotes', touch ? '1' : '0') === '1',
     theme: store.get('theme', 'auto'),
@@ -130,13 +147,13 @@
   // without the tag has the one build of the chicken-wasm-arch and
   // chicken-wasm-eh tags.
   const BUILDS = (() => {
-    const l = [], words = meta('chicken-wasm-builds').split(/\s+/).filter(w => w && w.indexOf('@') < 0);
+    const l = [], words = meta('wasm-builds').split(/\s+/).filter(w => w && w.indexOf('@') < 0);
     words.forEach((w, i) => {
       const [arch, eh, abi] = w.split(':');
       if (/^wasm(32|64)$/.test(arch) && /^(exnref|legacy|none)$/.test(eh) && !l.some(b => b.arch === arch))
         l.push({ arch, eh, dir: i ? arch + '/' : '', abi: /^[0-9a-f]{16}$/.test(abi || '') ? abi : null });
     });
-    return l.length ? l : [{ arch: meta('chicken-wasm-arch'), eh: meta('chicken-wasm-eh'), dir: '', abi: null }];
+    return l.length ? l : [{ arch: meta('wasm-arch'), eh: meta('wasm-eh'), dir: '', abi: null }];
   })();
   const PREFER = ['wasm64', 'wasm32'];     // the order of the automatic choice
 
@@ -344,7 +361,7 @@
   function outNode(text) {
     // stdout, with csi's "#;N> " prompts dimmed
     const span = document.createElement('span');
-    const parts = text.split(/(#;(?:[^\s>]*:)?\d+> )/);   // one group: the prompts at odd indices
+    const parts = text.split(E.console.promptSplit);   // one group: the prompts at odd indices
     for (let i = 0; i < parts.length; i++) {
       if (!parts[i]) continue;
       if (i % 2) {
@@ -518,14 +535,6 @@
   let unavailable = null;               // why nothing can run (set at start), or null
   let unavailableDetail = null;         // the same with what to do about it
 
-  function csiArgs() {
-    const extra = settings.args.trim() ? settings.args.trim().split(/\s+/) : [];
-    // CHICKEN_parse_command_line stops at the first non "-:" argument
-    return [...extra.filter(a => a.startsWith('-:')),
-            ...(settings.csirc.trim() ? [] : ['-n']),
-            ...extra.filter(a => !a.startsWith('-:'))];
-  }
-
   function kill() {
     if (replay) {                       // Restart, the watchdog, Settings, exit, crash
       const r = replay;
@@ -577,10 +586,10 @@
     setStatus('loading');
     let mod;
     try {
-      mod = await (replModuleP || (replModuleP = compileWasm(DIR + 'chicken-repl.wasm' + Q)));
+      mod = await (replModuleP || (replModuleP = compileWasm(DIR + E.wasmName + Q)));
     } catch (e) {
       replModuleP = null;
-      if (g === gen) fatal('; could not load ' + DIR + 'chicken-repl.wasm: ' + ((e && e.message) || e) + '\n; ' + HTTP_HINT);
+      if (g === gen) fatal('; could not load ' + DIR + E.wasmName + ': ' + ((e && e.message) || e) + '\n; ' + HTTP_HINT);
       return;
     }
     if (g !== gen) return;
@@ -591,27 +600,26 @@
       if (g !== gen) return;
     }
     let w;
-    try { w = new Worker(workerUrl('repl-worker.js')); }
+    try { w = new Worker(workerUrl(E.workerScript)); }
     catch (e) { fatal('; could not start the worker: ' + ((e && e.message) || e) + '\n; ' + HTTP_HINT); return; }
     worker = w;
     w.onmessage = e => { if (g === gen) onWorker(e.data); };
     w.onerror = e => {
       if (g !== gen) return;
       e.preventDefault();
-      fatal('; the interpreter worker failed: ' + ((e && e.message) || 'could not load repl-worker.js') + '\n; ' + HTTP_HINT);
+      fatal('; the interpreter worker failed: ' + ((e && e.message) || 'could not load ' + E.workerScript) + '\n; ' + HTTP_HINT);
     };
     w.onmessageerror = () => { if (g === gen) fatal('; a message from the interpreter could not be decoded'); };
     if (pk) pk.applied('console');
-    w.postMessage({
+    // (with csi's arguments and .csirc)
+    w.postMessage(E.console.initMessage({
       type: 'init',
-      args: csiArgs(),
-      csirc: settings.csirc.trim() ? settings.csirc : null,
       files: [...(pk ? pk.files() : []),
               ...[...uploads].map(([name, data]) => ({ path: HOME + name, data })),
               ...(opts.files || []).map(f => ({ path: HOME + f.name, data: f.data }))],
       sliceMs: settings.sliceMs,
       wasmModule: mod,
-    });
+    }, settings));
   }
 
   function finished(text, notice) {
@@ -652,7 +660,7 @@
       }
       setInputEnabled(true);
       if (!touch && document.activeElement !== $('src') && !document.querySelector('dialog[open]') &&
-          !$('panel-repl').hidden) line.focus();
+          !consolePanel.hidden) line.focus();
       updateStatus();
       break;
     case 'output':
@@ -673,9 +681,9 @@
     case 'state':
       state = m.state;
       lazy = !!m.lazy;
-      if (state === WAITING) {          // at the prompt it just printed
-        const p = PROMPT_END.exec(tail);
-        if (p) { promptUp = true; lastPrompt = p[0]; }
+      {                                 // at the prompt it just printed
+        const p = E.console.detectPrompt(m, tail);
+        if (p) { promptUp = p.up; lastPrompt = p.text; }
       }
       lazyControls();
       if (state === WAITING && atPrompt() && ilog) ilog.prompt();
@@ -789,33 +797,11 @@
     line.style.height = line.scrollHeight + 'px';
   }
 
-  // Touch keyboards "smart quote" apostrophes and quotes; outside string
-  // literals they are never what the user meant in Scheme.
-  function straightenQuotes(s) {
-    let out = '', inStr = false, curly = false;
-    for (let i = 0; i < s.length; i++) {
-      const c = s[i];
-      if (inStr) {
-        if (c === '\\') { out += c + (s[++i] || ''); continue; }
-        if (c === '"' || (curly && c === '”')) { out += '"'; inStr = false; continue; }
-        out += c;
-      } else if (c === '"' || c === '“' || c === '”') {
-        out += '"'; inStr = true; curly = c !== '"';
-      } else if (c === '‘' || c === '’') out += "'";
-      else if (c === ';') {                // a comment runs to the end of the line
-        const j = s.indexOf('\n', i);
-        const end = j < 0 ? s.length : j;
-        out += s.slice(i, end); i = end - 1;
-      } else out += c;
-    }
-    return out;
-  }
-
   function submit() {
     if (!worker || !alive || !ready || replay) return;
     let text = line.value;
-    // (not JavaScript: ",js 'don’t'" means what it says)
-    if (settings.quotes && !/^\s*,js(\s|$)/.test(text)) text = straightenQuotes(text);
+    // (touch keyboards' curly quotes)
+    if (settings.quotes) text = E.console.straightenQuotes(text);
     if (text.trim() && history[history.length - 1] !== text) {
       history.push(text);
       if (history.length > HISTORY_MAX) history = history.slice(-HISTORY_MAX);
@@ -876,7 +862,7 @@
   });
 
   document.addEventListener('keydown', e => {
-    if (document.querySelector('dialog[open]') || $('panel-repl').hidden) return;
+    if (document.querySelector('dialog[open]') || consolePanel.hidden) return;
     const k = e.key.toLowerCase();
     if (e.key === 'Escape') { e.preventDefault(); stop(); }
     else if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && k === 'c') {
@@ -962,8 +948,7 @@
   const dlg = $('settings');
   let archShown = null;                 // the build checked when the dialog opened
   $('settings-btn').addEventListener('click', () => {
-    $('set-csirc').value = settings.csirc;
-    $('set-args').value = settings.args;
+    for (const f of E.settings) $(f.input).value = settings[f.id];
     $('set-slice').value = settings.sliceMs;
     $('set-quotes').checked = settings.quotes;
     for (const r of document.querySelectorAll('input[name="theme"]')) r.checked = r.value === settings.theme;
@@ -976,16 +961,14 @@
   $('set-packages').addEventListener('click', () => { if (pk) pk.open(); });
   dlg.addEventListener('close', () => {
     if (dlg.returnValue !== 'save') return;
-    settings.csirc = $('set-csirc').value;
-    settings.args = $('set-args').value;
+    for (const f of E.settings) settings[f.id] = $(f.input).value;
     settings.sliceMs = Math.max(5, Math.min(1000, Number($('set-slice').value) || 50));
     settings.quotes = $('set-quotes').checked;
     const th = document.querySelector('input[name="theme"]:checked');
     settings.theme = th ? th.value : 'auto';
     const ar = document.querySelector('input[name="arch"]:checked');
     settings.arch = ar ? ar.value : 'auto';
-    store.set('csirc', settings.csirc);
-    store.set('args', settings.args);
+    for (const f of E.settings) store.set(f.id, settings[f.id]);
     store.set('sliceMs', String(settings.sliceMs));
     store.set('quotes', settings.quotes ? '1' : '0');
     store.set('theme', settings.theme);
@@ -1003,7 +986,7 @@
       return;
     }
     applyTheme();
-    document.dispatchEvent(new Event('chicken:settings'));
+    document.dispatchEvent(new Event(E.id + ':settings'));
     // a build this browser turned out not to run: say so
     if (archChoice && archChoice.build && settings.arch !== 'auto' && archChoice.build.arch !== settings.arch)
       for (const t of archChoice.notes) note(t);
@@ -1012,7 +995,7 @@
 
   // ---- tabs
 
-  // in DOM order: REPL, Notebook (notebook.js), Compile to C
+  // in DOM order: REPL (consoleTab), Notebook (notebook.js), Compile to C
   const tabs = [...document.querySelectorAll('[role="tablist"] [role="tab"]')];
   function selectTab(tab, focus) {
     for (const t of tabs) {
@@ -1024,11 +1007,11 @@
     const nb = tab.id === 'tab-notebook';
     $('toolbar').hidden = nb;
     if ($('nb-toolbar')) $('nb-toolbar').hidden = !nb;
-    $('toolbar').style.visibility = tab === tabs[0] ? '' : 'hidden';
+    $('toolbar').style.visibility = tab === consoleTab ? '' : 'hidden';
     statusPill.style.visibility = nb ? 'hidden' : '';   // the notebook has its own
     if (focus) tab.focus();
-    document.dispatchEvent(new CustomEvent('chicken:tab', { detail: { id: tab.id } }));
-    if (tab === tabs[0]) {
+    document.dispatchEvent(new CustomEvent(E.id + ':tab', { detail: { id: tab.id } }));
+    if (tab === consoleTab) {
       render();
       term.scrollTop = term.scrollHeight;
       // (arrow keys on the tabs keep the focus there)
@@ -1261,7 +1244,7 @@
       transcript: t.chunks, transcriptCut: t.cut,
       inputs, entry: line.value.slice(0, L.ENTRY_MAX),
       uploads: up, home: home.files, homeNote: home.note,
-      settings: { csirc: settings.csirc, args: settings.args },
+      settings: Object.fromEntries(E.settings.map(f => [f.id, settings[f.id]])),
       saved: { build: BUILD, arch: ARCH, eh: EH },
       packages: pk ? pk.urls() : [],
     };
@@ -1297,7 +1280,7 @@
       }
       note('; restored ' + plural(s.uploads.length, 'uploaded file') + ': ' + someNames(s.uploads.map(f => f.name)));
     }
-    if (s.settings.csirc !== settings.csirc || s.settings.args !== settings.args)
+    if (E.settings.some(f => s.settings[f.id] !== settings[f.id]))
       note('; it was saved with another .csirc or other csi arguments (see Settings); this interpreter uses the current ones');
     // its packages are offered, not fetched
     const missing = pk ? pk.offer(s.packages, { from: '“' + meta.name + '”', open: true }) : s.packages;
@@ -1378,7 +1361,7 @@
     writeHome(r.home);
     setInputEnabled(true);
     updateStatus();
-    if (!touch && !document.querySelector('dialog[open]') && !$('panel-repl').hidden) line.focus();
+    if (!touch && !document.querySelector('dialog[open]') && !consolePanel.hidden) line.focus();
     cleanGen = consoleGen;              // (a replay is no change)
   }
   // the saved home files, after the replay: home ends as it was saved
@@ -1446,7 +1429,7 @@
 
   function replModule() {               // of the build chosen
     if (!replModuleP) {
-      const p = compileWasm(DIR + 'chicken-repl.wasm' + Q);
+      const p = compileWasm(DIR + E.wasmName + Q);
       replModuleP = p;
       p.catch(() => { if (replModuleP === p) replModuleP = null; });
     }
@@ -1459,7 +1442,9 @@
     get unavailable() { return unavailable; },              // one line
     get unavailableDetail() { return unavailableDetail; },  // and what to do
     replModule,                         // Promise<WebAssembly.Module>, compiled once
-    straightenQuotes, countLines,
+    straightenQuotes: E.languages[0] && E.languages[0].straightenQuotes,   // Scheme's
+    countLines,
+    engine: E,                          // engine-page.js's
     uploads,                            // name -> Uint8Array
     onUpload(f) { uploadHooks.push(f); },
     uploadFiles,

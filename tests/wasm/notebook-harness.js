@@ -30,7 +30,8 @@
 // the cells in lang-scheme.js and lang-js.js, the .scm file of
 // percent-format.js, notebook-lib.js's JavaScript cells, Markdown and
 // markup sanitizer: tidyHtml, dropHandlers, and sanitizeMarkup on a
-// stand-in DOM) and the constants of states.js.  Part K drives the
+// stand-in DOM), the constants of states.js and the engine of the page,
+// engine-page.js (csi's arguments, prompt and texts).  Part K drives the
 // kernel ("csi -n -e (##webnb#kernel)") through repl-driver.js: it posts
 // requests with post() and reads the events on fd 3.  Part C drives the
 // page's client, nb-kernel.js, against the real WEB_DIR/repl-worker.js
@@ -82,6 +83,7 @@ const Percent = require(path.join(srcWeb, 'percent-format.js'));
 const LangScheme = require(path.join(srcWeb, 'lang-scheme.js'));
 const LangJs = require(path.join(srcWeb, 'lang-js.js'));
 const States = require(path.join(srcWeb, 'states.js'));
+const Engine = require(path.join(srcWeb, 'engine-page.js'));
 const { BUSY, WAITING, SLEEPING, IDLE, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } = States;
 const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(webDir, sub, 'chicken-repl.wasm')));
 if (!eggsOnly) console.log('# ' + arch + ' modules in ' + path.join(webDir, sub));
@@ -138,7 +140,7 @@ async function kernel(opts = {}) {
   const s = { items: [], states: [], exit: null, crash: null, carry: '', rid: 0,
               unacked: 0, high: Infinity, onEvent: null, maxChunk: 0 };
   s.drv = await Driver.start(createChickenRepl, {
-    args: opts.args || Kernel.kernelArgs(opts.argString || ''),
+    args: opts.args || Engine.kernel.kernelArgv(opts.argString || ''),
     csirc: opts.csirc == null ? null : opts.csirc,
     files: opts.files,
     sliceMs: opts.sliceMs,
@@ -239,6 +241,61 @@ async function partL() {
     const at = f => pageHtml.indexOf('<script src="' + f + '?');
     assert(at('states.js') >= 0 && ['repl.js', 'nb-kernel.js', 'notebook.js'].every(f => at(f) > at('states.js')),
            'index.html loads states.js before repl.js, nb-kernel.js and notebook.js');
+  });
+
+  // engine-page.js has what the console and the notebook used to have
+  // as constants: the same arguments, prompt and texts as before
+  await check('L-EP1 engine-page.js: csi\'s arguments, init, prompt and quotes; the page\'s ids and the order of its scripts', async () => {
+    assert(Object.isFrozen(Engine) && ['brand', 'ids', 'console', 'kernel', 'settings'].every(k => Object.isFrozen(Engine[k])), 'frozen');
+    eq([Engine.id, Engine.storagePrefix, Engine.metaPrefix, Engine.workerScript, Engine.wasmName],
+       ['chicken', 'chicken-repl.', 'chicken-', 'repl-worker.js', 'chicken-repl.wasm'], 'names');
+    eq(Engine.settings.map(f => [f.id, f.input, f.def]), [['csirc', 'set-csirc', ''], ['args', 'set-args', '']], 'settings');
+    eq(Engine.languages, [LangScheme, LangJs], 'languages');
+    // csi's arguments: "-:" options first, then -n without a .csirc
+    const C = Engine.console;
+    eq([{ args: '', csirc: '' }, { args: '  -:s128k foo -:x bar ', csirc: '' }, { args: '-R srfi-1', csirc: '(x)' },
+        { args: '-b', csirc: ' \n' }].map(C.argsFor),
+       [['-n'], ['-:s128k', '-:x', '-n', 'foo', 'bar'], ['-R', 'srfi-1'], ['-n', '-b']], 'argsFor');
+    const base = { type: 'init', sliceMs: 50 };
+    const m = C.initMessage(base, { args: '-w', csirc: '(define a 1)' });
+    assert(m === base, 'initMessage completes its base');
+    eq(m, { type: 'init', sliceMs: 50, args: ['-w'], csirc: '(define a 1)' }, 'initMessage');
+    eq(C.initMessage({}, { args: '', csirc: '  ' }).csirc, null, 'a blank .csirc is none');
+    eq(Engine.kernel.initFields({ args: '-:s1m -R srfi-1 -b x', csirc: '' }),
+       { args: ['-:s1m', '-R', 'srfi-1', '-n', '-e', '(##webnb#kernel)'], csirc: null }, 'initFields');
+    eq(Engine.kernel.initFields({ args: '', csirc: '(f)' }).csirc, '(f)', 'initFields: .csirc');
+    // the prompt: "#;3> ", in a module "#;m:3> "
+    eq([['#;3> ', WAITING], ['x\n#;srfi-1:12> ', WAITING], ['#;3> ', BUSY], ['#;3> x', WAITING], ['#;3>', WAITING]]
+         .map(([tail, state]) => C.detectPrompt({ type: 'state', state }, tail)),
+       [{ up: true, text: '#;3> ' }, { up: true, text: '#;srfi-1:12> ' }, null, null, null], 'detectPrompt');
+    eq('a#;1> b\n#;m:2> '.split(C.promptSplit), ['a', '#;1> ', 'b\n', '#;m:2> ', ''], 'promptSplit');
+    eq(C.promptEnd.source, require(path.join(srcWeb, 'session-store.js')).PROMPT_END.source, 'session-store.js has the same');
+    // curly quotes: straightened in Scheme outside strings and comments;
+    // not in a ,js line of the console
+    eq(LangScheme.straightenQuotes('(display “it’s”) ; don’t\n(f ‘x “a\\”b”)'),
+       '(display "it’s") ; don’t\n(f \'x "a\\”b")', 'Scheme');
+    eq(['(f ‘x)', ',js \'don’t\'', '  ,js\t“x”', ',jsx ’'].map(C.straightenQuotes),
+       ['(f \'x)', ',js \'don’t\'', '  ,js\t“x”', ',jsx \''], 'the console');
+    // the texts
+    const hints = Engine.brand.hints.split(/(\[[^\]\n]+\]|`[^`\n]+`)/);
+    assert(hints.every((p, i) => !(i % 2) || /^\[[^\[\]`]+\]$|^`[^`\[\]]+`$/.test(p)) && !/[[\]`]/.test(hints.filter((p, i) => !(i % 2)).join('')),
+           'hints: keys and code only where marked');
+    eq([Engine.brand.placeholder, Engine.brand.notebookTitle, Engine.brand.exportFooter('5.4.0')],
+       ['Type an expression', 'CHICKEN notebook', 'Exported from the CHICKEN Scheme notebook'], 'texts');
+    const ex = Engine.example();
+    assert(ex !== Engine.example() && ex.title === 'A tour of the notebook' && /^# CHICKEN Scheme notebook/.test(ex.cells[0].source) &&
+           ex.cells.some(c => c.lang === 'js'), 'example: ' + ex.title);
+    // the page: the console's ids are the engine's (the build rule writes
+    // them); its input line and hints are filled by repl.js
+    const tab = Engine.ids.consoleTab, panel = Engine.ids.consolePanel;
+    assert(!pageHtml.includes('@CONSOLE_') && pageHtml.includes('id="' + tab + '" aria-controls="' + panel + '"') &&
+           pageHtml.includes('id="' + panel + '" role="tabpanel" aria-labelledby="' + tab + '"'), 'index.html: the console\'s ids');
+    assert(/<textarea id="line"(?![^>]*placeholder)[^>]*>/.test(pageHtml) && pageHtml.includes('<p class="hints"></p>'),
+           'index.html: no placeholder or hints of its own');
+    assert(Engine.settings.every(f => pageHtml.includes(' id="' + f.input + '"')), 'index.html: the inputs of the settings');
+    const at = f => pageHtml.indexOf('<script src="' + f + '?');
+    assert(['states.js', 'lang-scheme.js', 'lang-js.js'].every(f => at(f) >= 0 && at(f) < at('engine-page.js')) &&
+           at('engine-page.js') < at('repl.js'), 'index.html loads engine-page.js after what it needs, before repl.js');
   });
 
   await check('L-JS1 rewrite: top-level let, const and class become var; lines are kept', async () => {
@@ -359,9 +416,9 @@ async function partL() {
        ['2 unclosed brackets', '2 extra closing brackets', '1 mismatched bracket', 'unclosed string, template or comment', ''],
        'JavaScript balanceText');
     for (const l of [LangScheme, LangJs])
-      eq(['id', 'label', 'short', 'fence', 'syn', 'highlight', 'balance', 'balanceText', 'quotes'].map(k => typeof l[k]),
-         ['string', 'string', 'string', 'object', 'string', 'function', 'function', 'function', 'boolean'], 'the shape of ' + l.id);
-    eq([LangScheme.quotes, LangJs.quotes], [true, false], 'curly quotes straightened in Scheme only');
+      eq(['id', 'label', 'short', 'fence', 'syn', 'highlight', 'balance', 'balanceText'].map(k => typeof l[k]),
+         ['string', 'string', 'string', 'object', 'string', 'function', 'function', 'function'], 'the shape of ' + l.id);
+    eq([typeof LangScheme.straightenQuotes, LangJs.straightenQuotes], ['function', null], 'curly quotes straightened in Scheme only');
     eq([LangScheme.fileFormat.ext, LangScheme.splitPercent, LangScheme.toPercent],
        ['.scm', LangScheme.fileFormat.fromText, LangScheme.fileFormat.toText], 'the .scm file');
     // the page loads each before what needs it, and all before notebook.js
@@ -1654,13 +1711,15 @@ function createWorker() {
   return shim;
 }
 
+// the kernel's init fields, as the page makes them of these settings
+const csiInit = (settings = {}) => () => Engine.kernel.initFields(Object.assign({ args: '', csirc: '' }, settings));
+
 function client(extra = {}) {
   const c = { cells: {}, states: [], cb: [], logs: [], all: [] };
   c.k = Kernel.create(Object.assign({
     createWorker,
     getModule: () => Promise.resolve(wasmModule),
-    args: () => '',
-    csirc: () => null,
+    init: csiInit(),
     files: () => [],
     sliceMs: () => 50,
     schedule: f => setImmediate(f),
@@ -1791,11 +1850,12 @@ async function partC() {
     eq(C.types('flood').slice(-1), ['done'], 'done last');
   });
 
-  await check('C10 kernelArgs keeps only what the kernel can use', async () => {
-    eq(Kernel.kernelArgs('-:s128k -R srfi-1 -e x -b -s y -n foo.scm -no-symbol-escape'),
-       ['-:s128k', '-R', 'srfi-1', '-n', '-e', '(##webnb#kernel)'], 'kernelArgs');
-    eq(Kernel.kernelArgs(''), ['-n', '-e', '(##webnb#kernel)'], 'empty');
-    eq(Kernel.kernelArgs('  -w -K prefix -I /x -R -e -: '),
+  await check('C10 kernelArgv keeps only what the kernel can use', async () => {
+    const kernelArgv = Engine.kernel.kernelArgv;
+    eq(kernelArgv('-:s128k -R srfi-1 -e x -b -s y -n foo.scm -no-symbol-escape'),
+       ['-:s128k', '-R', 'srfi-1', '-n', '-e', '(##webnb#kernel)'], 'kernelArgv');
+    eq(kernelArgv(''), ['-n', '-e', '(##webnb#kernel)'], 'empty');
+    eq(kernelArgv('  -w -K prefix -I /x -R -e -: '),
        ['-:', '-w', '-K', 'prefix', '-I', '/x', '-n', '-e', '(##webnb#kernel)'], 'mixed');
   });
 
@@ -1819,8 +1879,8 @@ async function partC() {
   });
 
   await check('C12 .csirc and uploads through the client; the startup log', async () => {
-    const U = client({ csirc: () => '(display "from rc")\n(define rc 1)\n' +
-                                     '(import notebook) (show "rc show") (show (html "<b>x</b>"))\n',
+    const U = client({ init: csiInit({ csirc: '(display "from rc")\n(define rc 1)\n' +
+                                              '(import notebook) (show "rc show") (show (html "<b>x</b>"))\n' }),
                        files: () => [{ path: '/home/web_user/up.scm', data: new TextEncoder().encode('(define up 2)') }] });
     const d = await U.k.run('u', '(load "up.scm") (+ rc up)');
     eq(d.values, ['3'], 'values');
@@ -1860,7 +1920,7 @@ async function partC() {
   });
 
   await check('C15 a kernel that exits while starting: start() rejects, its message is logged', async () => {
-    const F = client({ args: () => '-R no-such-extension-here' });
+    const F = client({ init: csiInit({ args: '-R no-such-extension-here' }) });
     let why = null;
     await F.k.start().catch(e => { why = e; });
     assert(why && /exited/.test(why.reason), 'rejected: ' + J(why));
@@ -1918,7 +1978,7 @@ async function partC() {
   });
 
   await check('C19 a cell re-entering a continuation of the .csirc ends; the kernel goes on', async () => {
-    const R = client({ csirc: () => '(define kk #f)\n(call-with-current-continuation (lambda (k) (set! kk k)))\n' });
+    const R = client({ init: csiInit({ csirc: '(define kk #f)\n(call-with-current-continuation (lambda (k) (set! kk k)))\n' }) });
     const d = await R.k.run('a', '(kk #f) (display "after")');
     eq([d.type, d.count], ['done', 1], 'done');
     eq(R.logs.filter(([k]) => k === 'csirc').length, 1, 'one csirc event: ' + J(R.logs));

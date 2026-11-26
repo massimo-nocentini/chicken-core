@@ -19,7 +19,8 @@ yet, and the v1 messages stay valid while they are introduced.
     notebook.js    notebook tab   <------>                   hardening
     nb-kernel.js   kernel client  post-     repl-driver.js   the slice pump
     states.js      the numbers    Message   states.js
-                                                 |  exports, Module hooks
+    engine-page.js csi's args,                   |  exports, Module hooks
+                   init, prompt
                                             chicken-repl.js/.wasm
                                             webrepl-main.c   C entry points
                                             webio.scm        ports, yields
@@ -264,8 +265,8 @@ The kernel is a csi of its own, started as
 
     csi -:c [allowed options] -n -e "(##webnb#kernel)"
 
-(nb-kernel.js's `kernelArgs` keeps only the options that make sense
-for it).  It takes requests from the mailbox (`webrepl_post`) one at a
+(engine-page.js's `kernel.kernelArgv` keeps only the options that
+make sense for it, and nb-kernel.js sends them in `init`).  It takes requests from the mailbox (`webrepl_post`) one at a
 time, yielding IDLE while there is none, and reports on fd 3, one JSON
 object per line.  webnb.scm is the reference for the kernel, and
 nb-kernel.js's header for the client.

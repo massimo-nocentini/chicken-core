@@ -39,9 +39,10 @@
  *   highlight(text) -> [[kind, text]]     the colors of a cell
  *   balance(text) -> {depth, ok, stray, mismatch, open}
  *   balanceText(text) -> '' or what is not balanced, '1 unclosed ('
- *   quotes true                           a touch keyboard's curly quotes are
- *                                           straightened in its cells, outside
- *                                           strings (the setting, repl.js)
+ *   straightenQuotes(text) -> text        a touch keyboard's curly quotes
+ *                                           straightened, outside strings and
+ *                                           comments (the setting, repl.js;
+ *                                           the console's input too)
  *   scan(text, f) -> {depth, stray, mismatch, inStr, block}
  *   splitForms(text) -> [string]          one per blank-line separated
  *                                           group of top-level forms
@@ -50,8 +51,9 @@
  *   splitPercent(text), toPercent(nb)     its fromText and toText
  *
  * A language of the notebook is an object of this shape, from id to
- * quotes (lang-js.js is one too): notebook.js finds that of a code
- * cell by the cell's lang, and gives renderMarkdown its fence, syn and
+ * straightenQuotes, which is null in a language whose quotes are its
+ * own (lang-js.js is one too): notebook.js finds that of a code cell by
+ * the cell's lang, and gives renderMarkdown its fence, syn and
  * highlight.  highlight's pieces are [kind, text] whose texts add up to
  * the text, kind '' or a class of the page's (.syn-KIND); balance's depth
  * is that of the brackets still open, which the editor indents by.
@@ -135,7 +137,6 @@
     return out.map(trimBlankLines).filter(s => s.trim());
   }
   function trimBlankLines(s) { return s.replace(/^(?:[ \t]*\n)+/, '').replace(/(?:\n[ \t]*)+$/, '').replace(/[ \t]+$/, ''); }
-
 
   // what the badge of a cell says of its brackets: '' when they balance
   function balanceText(text) {
@@ -277,6 +278,30 @@
     return out.map(([k, a, b]) => [k, t.slice(a, b)]);
   }
 
+  // ---- curly quotes
+
+  // Touch keyboards "smart quote" apostrophes and quotes; outside string
+  // literals they are never what the user meant in Scheme.
+  function straightenQuotes(s) {
+    let out = '', inStr = false, curly = false;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (inStr) {
+        if (c === '\\') { out += c + (s[++i] || ''); continue; }
+        if (c === '"' || (curly && c === '”')) { out += '"'; inStr = false; continue; }
+        out += c;
+      } else if (c === '"' || c === '“' || c === '”') {
+        out += '"'; inStr = true; curly = c !== '"';
+      } else if (c === '‘' || c === '’') out += "'";
+      else if (c === ';') {                // a comment runs to the end of the line
+        const j = s.indexOf('\n', i);
+        const end = j < 0 ? s.length : j;
+        out += s.slice(i, end); i = end - 1;
+      } else out += c;
+    }
+    return out;
+  }
+
   // ---- the .scm file
 
   const fileFormat = PercentFormat && PercentFormat.create({
@@ -285,6 +310,6 @@
   });
 
   return { id: 'scheme', label: 'Scheme', short: 'Scheme', fence: /^(?:scheme|scm|chicken|lisp)?$/i, syn: '',
-           highlight, balance, balanceText, quotes: true, scan, splitForms, fileFormat,
+           highlight, balance, balanceText, straightenQuotes, scan, splitForms, fileFormat,
            splitPercent: fileFormat && fileFormat.fromText, toPercent: fileFormat && fileFormat.toText };
 });
