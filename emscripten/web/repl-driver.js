@@ -25,8 +25,9 @@
  */
 
 /* UMD: a CommonJS module in node (tests), the global ChickenReplDriver in
- * a worker (importScripts, after js-lexer.js and states.js, which it
- * takes then).
+ * a worker (importScripts, after js-lexer.js and states.js, whose
+ * WasmWeb.JsLexer and WasmWeb.States it takes then, before the worker
+ * makes WasmWeb unreachable).
  *
  *   const drv = await ChickenReplDriver.start(createChickenRepl, options);
  *
@@ -69,7 +70,7 @@
  *                timer), which the host should pass on soon
  *   jsLexer      js-lexer.js, which JavaScript cells and ,js need
  *                (webjs-pre.js's RUN_JS); by default the one found
- *                beside this file (node) or as the global ChickenJsLexer
+ *                beside this file (node) or as WasmWeb.JsLexer
  *
  * The JavaScript bridge (webjs.scm) wakes the driver when a promise
  * js-await waits for settles, or a call from JavaScript was queued
@@ -93,7 +94,10 @@
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory(require('./js-lexer.js'), require('./states.js'));
-  else root.ChickenReplDriver = factory(root.ChickenJsLexer, root.ChickenWebStates);
+  else {
+    const W = root.WasmWeb || {};
+    root.ChickenReplDriver = factory(W.JsLexer, W.States);
+  }
 })(typeof self !== 'undefined' ? self : this, function (Lexer, States) {
   'use strict';
 

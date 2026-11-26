@@ -1,0 +1,18 @@
+{
+ "v": 1,
+ "id": "sqa8tg1j0mwun6r0l",
+ "kind": "notebook",
+ "name": "fixture notebook",
+ "kindName": "notebook\u0000fixture notebook",
+ "created": "2026-11-24T11:59:36.261Z",
+ "modified": "2026-11-24T11:59:36.261Z",
+ "rev": 1,
+ "size": 11395,
+ "build": "6c6e7a28-4280894496",
+ "arch": "wasm64",
+ "summary": {
+  "cells": 21,
+  "code": 19,
+  "files": 2
+ }
+}

@@ -61,9 +61,12 @@ function moduleArch(html) {
 const { arch, sub } = moduleArch(fs.readFileSync(path.join(webDir, 'index.html'), 'utf8'));
 const modDir = path.join(webDir, sub);
 const createChickenRepl = require(path.join(modDir, 'chicken-repl.js'));
-const Driver = require(path.join(__dirname, '..', '..', 'emscripten', 'web', 'repl-driver.js'));
+// the page's scripts in the source tree, by name: the one place that
+// knows where they are
+const webSrc = f => path.join(__dirname, '..', '..', 'emscripten', 'web', f);
+const Driver = require(webSrc('repl-driver.js'));
 const { RUNNING, WAITING, BUSY, EXITED, SLEEPING, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } =
-  require(path.join(__dirname, '..', '..', 'emscripten', 'web', 'states.js'));
+  require(webSrc('states.js'));
 const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(modDir, 'chicken-repl.wasm')));
 console.log('# ' + arch + ' modules in ' + modDir);
 

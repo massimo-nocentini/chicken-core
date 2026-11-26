@@ -83,10 +83,13 @@ class TextEncoder {
 globalThis.TextDecoder = TextDecoder;
 globalThis.TextEncoder = TextEncoder;
 
+// the page's scripts, by name, beside REPL_DRIVER: the one place that
+// knows where they are
+const webSrc = f => driverJs.replace(/[^/]*$/, f);
 load(modDir + '/chicken-repl.js');
 load(modDir + '/chicken-compiler.js');
-// the driver takes its constants from states.js, beside it
-load(driverJs.replace(/[^/]*$/, 'states.js'));
+// the driver takes its constants from states.js (WasmWeb.States)
+load(webSrc('states.js'));
 load(driverJs);
 const replBytes = readFile(modDir + '/chicken-repl.wasm', 'binary');
 const compilerBytes = readFile(modDir + '/chicken-compiler.wasm', 'binary');

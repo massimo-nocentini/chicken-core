@@ -24,12 +24,13 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* UMD: a CommonJS module in node, the global ChickenNotebookLib in the
- * page.  No dependencies, and no language: the languages of the cells
- * are lang-scheme.js and lang-js.js, whose highlighters it is given, and
- * the .scm file is percent-format.js.  The DOM is only touched through
- * the document passed in (renderMarkdown, sanitizeMarkup, rebuildHtml,
- * highlightDom) or the nodes (colorCode).
+/* UMD: a CommonJS module in node, WasmWeb.NotebookLib in the page, also
+ * as the global ChickenNotebookLib, its old name.  No dependencies, and
+ * no language: the languages of the cells (lang-*.js, the engine's)
+ * give it their highlighters, and the source file of a notebook is
+ * percent-format.js's.  The DOM is only touched through the document
+ * passed in (renderMarkdown, sanitizeMarkup, rebuildHtml, highlightDom)
+ * or the nodes (colorCode).
  *
  *   renderMarkdown(src, doc, idPrefix, opts?) -> DocumentFragment
  *                                         (opts {ids, langs, lazy}, or ids)
@@ -40,8 +41,9 @@
  *                                         and namespaces but SVG's)
  *   rebuildHtml(body, idPrefix, budget?, doc?) -> DocumentFragment
  *   MAX_NEST, MAX_WORK                    (what tidyHtml refuses)
- *   toJson(nb) -> string                  fromJson(text) -> {title, created,
- *                                           modified, chicken, packages, cells,
+ *   toJson(nb, format) -> string          fromJson(text, format, opts?) ->
+ *                                           {title, created, modified,
+ *                                           engineVersion, packages, cells,
  *                                           warnings}
  *   limitOutputs(outputs, max) -> outputs (as Import keeps them)
  *   newId() -> string                     slug(text) -> string
@@ -52,13 +54,19 @@
  *   colorCode(root, lookup, budget?) -> the budget left
  *   HIGHLIGHT_MAX                         the code colorCode colors at most
  *
- * highlight is a language's (lang-scheme.js): text -> the [kind, text]
+ * highlight is a language's (lang-*.js): text -> the [kind, text]
  * pieces whose texts add up to it; lookup(syn) is the highlight of the
  * code blocks renderMarkdown marked with data-syn SYN.
  *
- * A code cell has a language, lang 'js' for JavaScript (Scheme when it
- * is missing): .json writes it as "lang": "js", in a notebook of format
- * version 2 (version 1 has no JavaScript cell).
+ * format is the engine's notebook (its .json): {format (its name),
+ * metaKey (the key of meta that has the version of the engine the
+ * outputs are from: nb.engineVersion), maxVersion (the newest version
+ * of the format the engine reads), product (the engine's name, in the
+ * messages), languages [{id, label}] (those of the code cells, the
+ * first that of a cell without lang)}; without one it is a neutral
+ * 'wasm-notebook' of no language.  A code cell of another known
+ * language has its lang: .json writes it, in a notebook of format
+ * version 2 (version 1 has cells of the first language only).
  *
  * Untrusted markup is parsed inertly (DOMParser) and rebuilt element by
  * element from an allowlist; nothing is ever serialized back into
@@ -72,7 +80,10 @@
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.ChickenNotebookLib = factory();
+  else {
+    const W = root.WasmWeb || (root.WasmWeb = {});
+    W.NotebookLib = root.ChickenNotebookLib = factory();
+  }
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
@@ -565,12 +576,12 @@
   // opts: {ids, langs, lazy}, or the Set ids alone.  ids: heading ids
   // taken (by other cells), and given to the new ones; langs: the
   // languages of the fenced code blocks, [{fence, syn, highlight}] (a
-  // language of lang-scheme.js's shape is one): a block whose language
-  // a fence takes (a RegExp) is marked data-syn=syn by the first such,
-  // and colored by its highlight up to HIGHLIGHT_MAX characters in all,
-  // or with lazy left for colorCode().  Without langs no block is
-  // marked; {fence, highlight} is one language, of syn '', and {fence}
-  // without a highlight is lazy (pharo's notebook-lib.js)
+  // language of the cells is one): a block whose language a fence
+  // takes (a RegExp) is marked data-syn=syn by the first such, and
+  // colored by its highlight up to HIGHLIGHT_MAX characters in all, or
+  // with lazy left for colorCode().  Without langs no block is marked;
+  // {fence, highlight} is one language, of syn '', and {fence} without
+  // a highlight is lazy (pharo's notebook-lib.js)
   function renderMarkdown(src, doc, idPrefix, opts) {
     const o = opts instanceof Set ? { ids: opts } : opts || {};
     const frag = doc.createDocumentFragment();
@@ -1537,18 +1548,21 @@
   const str = (x, max) => typeof x === 'string' && x.length <= (max || Infinity);
   const strOrNull = x => x === null || x === undefined ? null : typeof x === 'string' ? x.slice(0, 4096) : null;
 
+  // the fields of the errors of every engine: column and traceback (a
+  // text) only when an error has them
   function cleanError(e) {
     if (!e || typeof e !== 'object' || typeof e.text !== 'string') return null;
     const chain = Array.isArray(e.chain) ? e.chain.slice(0, 200).filter(f => f && typeof f === 'object' && typeof f.where === 'string')
       .map(f => ({ where: f.where.slice(0, 200), proc: strOrNull(f.proc), form: strOrNull(f.form) })) : [];
-    return {
+    return Object.assign({
       text: e.text.slice(0, 65536),
       kind: Array.isArray(e.kind) ? e.kind.filter(k => typeof k === 'string').slice(0, 16).map(k => k.slice(0, 64)) : [],
       location: strOrNull(e.location),
       form: Number.isInteger(e.form) && e.form > 0 ? e.form : e.form === 'print' ? 'print' : null,
       line: Number.isInteger(e.line) && e.line > 0 ? e.line : null,
       chain,
-    };
+    }, Number.isInteger(e.column) && e.column > 0 ? { column: e.column } : {},
+       typeof e.traceback === 'string' ? { traceback: e.traceback.slice(0, 65536) } : {});
   }
   // an error or note of a callback that ran after its cell (which leaves
   // the cell's status as it was)
@@ -1559,7 +1573,7 @@
     case 'stream':
       return (o.name === 'stdout' || o.name === 'stderr' || o.name === 'stdin') && str(o.text)
         ? { k: 'stream', name: o.name, text: o.text } : null;
-    case 'value':                       // text null: "; no values"
+    case 'value':                       // text null: no values (the language says how)
       return o.text === null || str(o.text) ? { k: 'value', text: o.text } : null;
     case 'note':
       return str(o.text, 4096) ? Object.assign({ k: 'note', text: o.text }, o.bad === true ? { bad: true } : {}, callback(o)) : null;
@@ -1610,21 +1624,34 @@
 
   // a code cell's status is saved when it did not succeed
   const FAILED = new Set(['error', 'interrupted']);
-  const isJs = c => c.type === 'code' && c.lang === 'js';
 
-  // version 2: a notebook with JavaScript cells (which a page that reads
-  // version 1 runs as Scheme, warned).  A text cell that was a
-  // JavaScript cell keeps its lang too, to be one again.
-  function toJson(nb) {
+  // the format of a notebook (see the top), with what toJson and
+  // fromJson need of it: its languages by id, the first, and whether a
+  // lang is another known one (written, and kept)
+  const NEUTRAL = { format: 'wasm-notebook', metaKey: 'engine', maxVersion: 2, product: '', languages: [] };
+  function formatOf(f) {
+    const F = f && typeof f.format === 'string' ? f : NEUTRAL;
+    const langs = (F.languages || []).filter(l => l && typeof l.id === 'string');
+    const first = langs.length ? langs[0] : null, known = new Set(langs.map(l => l.id));
+    return { format: F.format, metaKey: F.metaKey || NEUTRAL.metaKey, maxVersion: F.maxVersion || NEUTRAL.maxVersion,
+             product: F.product || '', first: first && first.id, label: (first && first.label) || 'code',
+             other: lang => typeof lang === 'string' && known.has(lang) && lang !== first.id };
+  }
+
+  // version 2: a notebook with cells of another language than the first
+  // (which a page that reads version 1 runs in the first, warned).  A
+  // text cell that was such a cell keeps its lang too, to be one again.
+  function toJson(nb, format) {
+    const F = formatOf(format);
     return JSON.stringify({
-      format: 'chicken-notebook',
-      version: nb.cells.some(isJs) ? 2 : 1,
+      format: F.format,
+      version: nb.cells.some(c => c.type === 'code' && F.other(c.lang)) ? 2 : 1,
       meta: Object.assign({ title: nb.title || 'Untitled', created: nb.created || null, modified: nb.modified || null,
-                            chicken: nb.chicken || null, arch: nb.arch || null },
+                            [F.metaKey]: nb.engineVersion || null, arch: nb.arch || null },
                           nb.packages && nb.packages.length ? { packages: nb.packages } : {}),
       cells: nb.cells.map(c => {
         const o = { id: c.id, type: c.type, source: c.source };
-        if (c.lang === 'js') o.lang = 'js';
+        if (F.other(c.lang)) o.lang = c.lang;
         if (c.type === 'code' && Number.isInteger(c.count)) o.count = c.count;
         if (c.type === 'code' && FAILED.has(c.status)) o.status = c.status;
         if (c.outputs && c.outputs.length) o.outputs = c.outputs;
@@ -1645,16 +1672,17 @@
   }
 
   // OPTS.limits false: no limits, for what the page saved itself
-  function fromJson(text, opts) {
+  function fromJson(text, format, opts) {
+    const F = formatOf(format);
     const lim = opts && opts.limits === false ? NO_LIMITS : LIMITS;
     if (typeof text !== 'string') throw new Error('not a notebook');
     if (text.length > lim.file) throw new Error('the file is larger than 5 MB');
     let j;
     try { j = JSON.parse(text); } catch (e) { throw new Error('not valid JSON: ' + e.message); }
-    if (!j || typeof j !== 'object' || j.format !== 'chicken-notebook' || !Array.isArray(j.cells))
-      throw new Error('not a CHICKEN notebook (format "chicken-notebook" expected)');
+    if (!j || typeof j !== 'object' || j.format !== F.format || !Array.isArray(j.cells))
+      throw new Error('not a ' + (F.product ? F.product + ' ' : '') + 'notebook (format "' + F.format + '" expected)');
     const warnings = [];
-    if (typeof j.version === 'number' && j.version > 2)
+    if (typeof j.version === 'number' && j.version > F.maxVersion)
       warnings.push('This notebook was saved by a newer version (format ' + j.version + '); it was imported as far as possible.');
     if (j.cells.length > lim.cells) throw new Error('more than ' + lim.cells + ' cells');
     const meta = j.meta && typeof j.meta === 'object' ? j.meta : {};
@@ -1667,8 +1695,8 @@
       while (seen.has(id)) id = newId();
       seen.add(id);
       const cell = { id, type: c.type, source: c.source };
-      if (c.lang === 'js') cell.lang = 'js';
-      else if (c.type === 'code' && typeof c.lang === 'string' && c.lang !== 'scheme') unknown++;
+      if (F.other(c.lang)) cell.lang = c.lang;
+      else if (c.type === 'code' && typeof c.lang === 'string' && c.lang !== F.first) unknown++;
       if (c.type === 'code' && Number.isInteger(c.count) && c.count > 0 && c.count < 1e9) cell.count = c.count;
       if (c.type === 'code' && FAILED.has(c.status)) cell.status = c.status;
       if (Array.isArray(c.outputs)) {
@@ -1681,14 +1709,15 @@
     }
     if (dropped) warnings.push(dropped + ' invalid cell' + (dropped > 1 ? 's were' : ' was') + ' skipped.');
     if (unknown) warnings.push(unknown + (unknown > 1 ? ' cells' : ' cell') + ' in a language this page does not know ' +
-                               (unknown > 1 ? 'were imported as Scheme cells.' : 'was imported as a Scheme cell.'));
+                               (unknown > 1 ? 'were imported as ' + F.label + ' cells.'
+                                : 'was imported as a ' + F.label + ' cell.'));
     if (cut) warnings.push(cut + (cut > 1 ? ' cells had' : ' cell had') + ' more than ' + lim.outputs +
                            ' outputs, so some were left out.');
     return {
       title: typeof meta.title === 'string' ? meta.title.slice(0, 200) : '',
       created: cleanDate(meta.created), modified: cleanDate(meta.modified),
-      // the version of CHICKEN whose outputs it has, or null
-      chicken: typeof meta.chicken === 'string' && meta.chicken ? meta.chicken.slice(0, 100) : null,
+      // the version of the engine whose outputs it has, or null
+      engineVersion: typeof meta[F.metaKey] === 'string' && meta[F.metaKey] ? meta[F.metaKey].slice(0, 100) : null,
       packages: cleanPackages(meta.packages),
       cells, warnings,
     };

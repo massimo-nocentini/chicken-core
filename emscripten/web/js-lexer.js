@@ -1,4 +1,4 @@
-/* js-lexer.js - a small tokenizer of JavaScript, for JavaScript cells and ,js
+/* js-lexer.js - a small tokenizer of JavaScript, for JavaScript cells and lines
  *
  * Copyright (c) 2026, The CHICKEN Team
  * All rights reserved.
@@ -24,14 +24,15 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* UMD: a CommonJS module in node (tests, and repl-driver.js there), the
- * global ChickenJsLexer in a worker (importScripts, before
- * repl-driver.js) and in the page.  No DOM, no state: every function
- * is pure, and takes no global when it is called.
+/* UMD: a CommonJS module in node (tests, and repl-driver.js there),
+ * WasmWeb.JsLexer in a worker (importScripts, before repl-driver.js) and
+ * in the page, also as the global ChickenJsLexer, its old name.  No DOM,
+ * no state: every function is pure, and takes no global when it is
+ * called.
  *
- * The JavaScript of notebook cells and of the REPL's ,js runs in the
- * worker (webjs-pre.js), and the page shows it (lang-js.js): both use
- * this file.
+ * The JavaScript of notebook cells and of the console runs in the
+ * engine's worker, and the page shows it (lang-js.js): both use this
+ * file.
  *
  *   tokens(src)      the tokens of SRC, {t, s, e, d}: type, range [s, e)
  *                    and the depth of brackets at its start (see below)
@@ -41,13 +42,17 @@
  *   incomplete(src)  whether more lines may finish SRC: it ends inside
  *                    a bracket, a string, a template or a comment, and
  *                    no line ended a string in it (an error already)
- *   balance(src)     {depth, stray, mismatch, open, ok}, as
- *                    lang-scheme.js's balance of Scheme
+ *   balance(src)     {depth, stray, mismatch, open, ok}, as the
+ *                    balance of a language of the cells
  *   highlight(src)   [[kind, text], ...] whose texts make SRC, kind a
  *                    class of the page's (.syn-KIND) or ''
- *   frames(stack)    the frames of an Error's stack that are the user's
- *                    (cells, ,js lines, scripts of other sites), as
- *                    [[where, proc], ...], the innermost last
+ *   frames(stack, own?)
+ *                    the frames of an Error's stack that are the user's
+ *                    (cells, the console's lines, scripts of other
+ *                    sites), as [[where, proc], ...], the innermost
+ *                    last: not those of the page's worker, driver and
+ *                    lexer, nor those of OWN (a Set of the names of the
+ *                    engine's own scripts, such as its module's)
  *
  * The types of tokens: space, comment (flag open when unterminated),
  * string (bad when a line ends it, open when the input does), tpl (the
@@ -74,7 +79,10 @@
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.ChickenJsLexer = factory();
+  else {
+    const W = root.WasmWeb || (root.WasmWeb = {});
+    W.JsLexer = root.ChickenJsLexer = factory();
+  }
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
@@ -363,8 +371,9 @@
     return out;
   }
 
-  // the page's own scripts, whose frames are the bridge's
-  const OWN = new Set(['chicken-repl.js', 'repl-worker.js', 'repl-driver.js', 'js-lexer.js', 'compiler-worker.js']);
+  // the page's own scripts, whose frames are the bridge's (and those
+  // the engine adds: frames' own)
+  const OWN = new Set(['repl-worker.js', 'repl-driver.js', 'js-lexer.js']);
   const CELL = /^(?:In|js)\[\d+\]$/;
   const MAX_FRAMES = 50;
 
@@ -374,7 +383,7 @@
     return m ? [m[1], m[2]] : null;
   }
 
-  function frames(stack) {
+  function frames(stack, own) {
     const lines = String(stack == null ? '' : stack).split('\n'), kept = [];
     for (let i = 0; i < lines.length && kept.length < MAX_FRAMES; i++) {
       const line = lines[i];
@@ -394,7 +403,7 @@
       if (CELL.test(fl[0])) where = fl[0] + ':' + fl[1];
       else if (/^(?:https?|blob):/.test(fl[0])) {
         const base = fl[0].replace(/[?#].*$/, '').replace(/^.*\//, '');
-        if (OWN.has(base)) continue;
+        if (OWN.has(base) || (own && own.has(base))) continue;
         where = base + ':' + fl[1];
       } else continue;
       let proc = name.replace(/^async /, '');

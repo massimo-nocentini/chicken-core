@@ -25,9 +25,11 @@
  */
 
 /* Packages of compiled extensions (made by "make wasm-package", see the
- * README) and the Packages dialog (dialog#packages).  repl.js creates
- * the one manager with window.ChickenPackages.create(host); the
- * notebook reaches it as ChickenPage.packages.  Needs package-check.js.
+ * README) and the Packages dialog (dialog#packages): the page's
+ * extension WasmWeb.extensions.packages, also the global
+ * ChickenPackages, its old name.  repl.js creates the one manager with
+ * its create(host); the notebook reaches it as WasmWeb.page.packages.
+ * Needs package-check.js.
  *
  * - A package is a manifest.json and, per build of the page it was made
  *   for, a bundle of files (.bundle.gz, or the raw .bundle without
@@ -35,7 +37,7 @@
  *   ABI of the build running (the third field of chicken-wasm-builds).
  * - Every file is checked (size, SHA-256 when crypto.subtle exists),
  *   and every side module (.so) compiled and checked as make
- *   wasm-package checks it (ChickenPackageCheck.checkModules): its
+ *   wasm-package checks it (WasmWeb.PackageCheck.checkModules): its
  *   imports against what this page's main module exports and imports,
  *   the dynamic linker's names and the package's other modules.  Any
  *   problem refuses the whole package before a single file reaches an
@@ -67,9 +69,11 @@
 (function () {
   'use strict';
 
-  const PC = window.ChickenPackageCheck;
+  const W = window.WasmWeb || (window.WasmWeb = {});
+  const PC = W.PackageCheck;
   const $ = id => document.getElementById(id);
   const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+  const someNames = l => l.slice(0, 5).join(', ') + (l.length > 5 ? ' and ' + (l.length - 5) + ' more' : '');
   function fmtSize(n) {
     if (!(n >= 0)) return '';
     if (n < 1024) return n + ' B';
@@ -756,6 +760,9 @@
       // restart: it has another version);
       // on('change', f(kind, entry)): 'removed' or 'replaced'
       on(k, f) { if (hooks[k]) hooks[k].push(f); },
+      // what the package of an on('load') holds, for the console's note
+      // of it: " (eggs: NAME, ...)", or ''
+      contents: e => (e.eggs && e.eggs.length ? ' (eggs: ' + someNames(e.eggs.map(g => g.name)) + ')' : ''),
       // the URLs of LIST (a save's) not loaded here, listed in the dialog
       // (not fetched); opts: {from: what used them, open: show the dialog}
       offer(list, opts) {
@@ -780,5 +787,6 @@
     });
   }
 
-  window.ChickenPackages = Object.freeze({ create, manifestUrl });
+  const X = W.extensions || (W.extensions = {});
+  X.packages = window.ChickenPackages = Object.freeze({ create, manifestUrl });
 })();

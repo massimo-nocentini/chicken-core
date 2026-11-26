@@ -105,7 +105,12 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
 // is the page as "make wasm WASM_WEB_PACKAGE_ORIGINS=<that origin>"
 // would make it.
 const packageDir = path.resolve(process.env.PACKAGE_DIR || path.join(webDir, '..', 'tests-run', 'packages', 'wasm-test-eggs'));
-const PC = require(path.join(path.dirname(new URL(import.meta.url).pathname), '..', '..', 'emscripten', 'web', 'package-check.js'));
+// the page's scripts in the source tree, by name: the one place that
+// knows where they are
+const webSrc = f => path.join(path.dirname(new URL(import.meta.url).pathname), '..', '..', 'emscripten', 'web', f);
+// the data an older page saved (roundtrip-harness.js reads it again)
+const savedData = f => path.join(path.dirname(new URL(import.meta.url).pathname), 'saved-data', f);
+const PC = require(webSrc('package-check.js'));
 const testPackage = (() => {
   const mf = path.join(packageDir, 'manifest.json');
   if (!fs.existsSync(mf)) return null;
@@ -657,6 +662,37 @@ async function runBrowser(name) {
     assert(!r.keys.length, 'storage keys of another prefix: ' + r.keys);
   });
 
+  // (the old global names stay, as the same objects, until they go;
+  // ChickenPage is WasmWeb.page with unavailable and unavailableDetail
+  // as the values, which WasmWeb.page's functions give)
+  await check(P + 'REPL: the page\'s scripts meet in WasmWeb: its modules, plugin, page and extensions, also under their old names', async () => {
+    const r = await page.evaluate(() => {
+      const W = window.WasmWeb, C = window.ChickenPage;
+      const OLD = { States: 'ChickenWebStates', SessionStore: 'ChickenSessionStore', PackageCheck: 'ChickenPackageCheck',
+                    JsLexer: 'ChickenJsLexer', NotebookLib: 'ChickenNotebookLib', PercentFormat: 'ChickenPercentFormat',
+                    LangJs: 'ChickenLangJs', NotebookKernel: 'ChickenNotebookKernel', plugin: 'ChickenEnginePage' };
+      const UNAV = ['unavailable', 'unavailableDetail'];
+      const kind = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return d.get ? 'get' : typeof d.value; };
+      return { keys: Object.keys(W).sort(), extensions: Object.keys(W.extensions).sort(),
+               notSame: Object.entries(OLD).filter(([k, o]) => !(W[k] && W[k] === window[o])).map(([k]) => k),
+               extSame: W.extensions.saves === window.ChickenSaves && W.extensions.packages === window.ChickenPackages,
+               frozen: [W.plugin, W.page, C, W.extensions.saves, W.extensions.packages].every(Object.isFrozen),
+               facade: [C !== W.page, Object.keys(C).join() === Object.keys(W.page).join(),
+                        Object.keys(W.page).filter(k => !UNAV.includes(k)).every(k => C[k] === W.page[k])],
+               kinds: UNAV.map(k => kind(W.page, k) + ':' + kind(C, k)),
+               values: UNAV.map(k => [W.page[k](), C[k]]) };
+    });
+    assert(r.keys.join() === 'JsLexer,LangJs,NotebookKernel,NotebookLib,PackageCheck,PercentFormat,SessionStore,States,' +
+           'extensions,page,plugin,register', 'WasmWeb: ' + r.keys);
+    assert(r.extensions.join() === 'packages,saves', 'extensions: ' + r.extensions);
+    assert(!r.notSame.length, 'not under their old names: ' + r.notSame);
+    assert(r.extSame, 'the extensions are ChickenSaves and ChickenPackages');
+    assert(r.frozen, 'frozen');
+    assert(r.facade.join() === 'true,true,true', 'ChickenPage is WasmWeb.page\'s facade: ' + r.facade);
+    assert(r.kinds.join() === 'function:get,function:get', 'unavailable and unavailableDetail: ' + r.kinds);
+    assert(JSON.stringify(r.values) === '[[null,null],[null,null]]', 'nothing is unavailable: ' + JSON.stringify(r.values));
+  });
+
   await check(P + 'REPL: straighten quotes leaves ,js alone', async () => {
     const quotes = async on => {
       await page.click('#settings-btn');
@@ -681,6 +717,25 @@ async function runBrowser(name) {
     await waitSince(/uploaded up\.scm .*,l up\.scm/);
     await evalTo(',l up.scm', /loaded up\n/);
     await evalTo('up-val', /\n99\n/);
+  });
+
+  // (the engine's words: formatNote, uploadHint; packages.js says what a
+  // package holds)
+  await check(P + 'REPL: the notes of an upload, and of what a package holds, exactly', async () => {
+    await mark();
+    await page.setInputFiles('#upload', { name: 'exact.scm', mimeType: 'text/plain', buffer: Buffer.from('(define ex 1)\n') });
+    await waitSince(/exact\.scm\n/);
+    const t = await since();
+    assert(/(^|\n); uploaded exact\.scm \(14 bytes\) — load it with ,l exact\.scm\n$/.test(t), 'upload note: ' + JSON.stringify(t));
+    const r = await page.evaluate(() => {
+      const pk = WasmWeb.page.packages;
+      if (!pk) return null;
+      const egg = name => ({ name, version: null });
+      return [pk.contents({ eggs: [] }), pk.contents({ eggs: [egg('a'), egg('b')] }),
+              pk.contents({ eggs: ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map(egg) })];
+    });
+    assert(JSON.stringify(r) === JSON.stringify(['', ' (eggs: a, b)', ' (eggs: a, b, c, d, e and 2 more)']),
+           'contents: ' + JSON.stringify(r));
   });
 
   await check(P + 'long output streams and stays capped', async () => {
@@ -1066,6 +1121,55 @@ async function runBrowser(name) {
         assert(st.join() === 'error,unavailable', file + ': status ' + st);
       } finally { await f.close(); }
     }
+  });
+
+  // an engine that gives less: no prompt in its output (promptEnd,
+  // promptSplit, detectPrompt), no sessions, no Compile to C tab; the
+  // console runs without them, and the page has no saves
+  await check(P + 'REPL: an engine without prompts in its output, sessions or a compiler still runs the console', async () => {
+    // (in a context of its own: the others' history and notebook stay)
+    const cx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const f = await cx.newPage();
+    const errs = [];
+    f.on('console', m => { if (m.type() === 'error') errs.push('console: ' + m.text()); });
+    f.on('pageerror', e => errs.push('pageerror: ' + e.message));
+    const edit = (re, edits) => f.route(re, async r => {
+      const resp = await r.fetch();
+      let body = await resp.text();
+      for (const [from, to] of edits) {
+        const was = body;
+        body = body.replace(from, to);
+        assert(body !== was, 'no ' + from + ' in ' + r.request().url());
+      }
+      await r.fulfill({ response: resp, body });
+    });
+    await edit(/\/engine-page\.js(\?|$)/, [['console: Object.freeze({ promptEnd: PROMPT_END, promptSplit: PROMPT_SPLIT, detectPrompt, ',
+                                            'console: Object.freeze({ '],
+                                           ['    sessions: SESSIONS,\n', '']]);
+    await edit(/\/index\.html(\?|$)/, [[/<button role="tab" id="tab-compile"[^]*?<\/button>/, ''],
+                                        [/<section class="panel" id="panel-compile"[^]*?<\/section>/, '']]);
+    try {
+      await f.goto(base + 'index.html');
+      assert(await f.$('#compile') === null, 'no Compile to C tab');
+      await f.waitForFunction(() => document.getElementById('status').dataset.state === 'waiting', null, { timeout: 60000 });
+      await f.fill('#line', '(+ 1 2)');
+      await f.press('#line', 'Enter');
+      await f.waitForFunction(() => /\n3\n/.test(document.getElementById('term').textContent), null, { timeout: 20000 });
+      const r = await f.evaluate(() => ({ page: typeof WasmWeb.page, saves: !!(WasmWeb.extensions && WasmWeb.extensions.saves),
+                                          sessions: 'sessions' in WasmWeb.plugin, dimmed: document.querySelectorAll('#term .p').length }));
+      assert(r.page === 'object' && !r.saves && !r.sessions && r.dimmed === 0, 'the page: ' + JSON.stringify(r));
+      await f.click('#tab-notebook');
+      await f.waitForFunction(() => document.getElementById('nb-status').dataset.state === 'ready', null, { timeout: 60000 });
+      await f.click('#nb-end-code');
+      const li = f.locator('#nb-cells > li').last();
+      await li.locator('.nb-src').fill('(+ 2 3)');
+      await li.locator('.nb-src').press('Control+Enter');
+      await f.waitForFunction(() => [...document.querySelectorAll('#nb-cells > li')].pop().dataset.status === 'ok', null,
+                              { timeout: 30000 });
+      const out = await li.locator('.nb-value').allTextContents();
+      assert(out.join() === '5', 'the notebook: ' + out);
+      assert(!errs.length, errs.join('\n'));
+    } finally { await cx.close(); }
   });
 
   await check(P + 'REPL: a module that failed to compile is fetched again once: a newer one is kept', async () => {
@@ -2337,6 +2441,15 @@ async function runBrowser(name) {
     assert((await nbValues(i)).join() === '99', 'value ' + await nbOut(i));
   });
 
+  // (the hint is the first language's, lang-scheme.js's uploadHint)
+  await check(P + 'notebook: an upload\'s toast says how Scheme loads it', async () => {
+    await page.setInputFiles('#nb-upload', [{ name: 'nbhint.scm', mimeType: 'text/plain', buffer: Buffer.from('(define nbhint 1)\n') },
+                                            { name: 'nbhint2.scm', mimeType: 'text/plain', buffer: Buffer.from('(define nbhint2 2)\n') }]);
+    await page.waitForFunction(() => /nbhint2\.scm/.test(document.getElementById('nb-toast-text').textContent));
+    const t = await page.textContent('#nb-toast-text');
+    assert(t === 'Uploaded nbhint.scm, nbhint2.scm. Load it with (load "nbhint.scm").', 'toast: ' + t);
+  });
+
   await check(P + 'notebook: settings re-theme it but do not restart the kernel', async () => {
     await nbEval('(define p21 5)');
     const setTheme = async t => {
@@ -2344,7 +2457,10 @@ async function runBrowser(name) {
       await page.waitForSelector('#settings[open]');
       await page.check(`input[name="theme"][value="${t}"]`);
       await page.click('#settings .actions .btn.primary');
-      await page.waitForFunction(() => !document.getElementById('settings').open);
+      // (the dialog's close event, which applies the theme, comes after
+      // it is closed: the theme applied)
+      await page.waitForFunction(t => (t === 'auto' ? !document.documentElement.dataset.theme
+                                        : document.documentElement.dataset.theme === t), t);
     };
     await setTheme('dark');
     const bg = await page.$eval('.nb-editor', e => getComputedStyle(e).backgroundColor);
@@ -2457,7 +2573,7 @@ async function runBrowser(name) {
         { id: 'd1', type: 'code', source: '1', outputs: [{ k: 'value', text: '1' }, { k: 'evil', text: 'x' },
                                                           { k: 'display', mime: 'text/javascript', data: 'x' }] },
         { id: 'd1', type: 'code', source: '2', count: 'x' },
-        { type: 'shell', source: 'rm' }, { id: 'ok', type: 'markdown', source: 7 }] }));
+        { type: 'shell', source: 'rm' }, { id: 'ok', type: 'markdown', source: 7 }] }), window.WasmWeb.plugin.notebook);
       // lines that would read as markers survive the round trip
       const marks = [{ type: 'markdown', source: '```mermaid\n%% a\n```' }, { type: 'code', source: '1\n;;%% b\n;; \\%% c\n2' }];
       const back = S.splitPercent(S.toPercent({ title: 't', cells: marks })).cells;
@@ -3035,6 +3151,64 @@ async function runBrowser(name) {
     await waitStatus('ready', 60000);
   });
 
+  // (the engine's words: initFileName, the settings' other, its
+  // sessions' skipFiles)
+  await check(P + 'saves: .csirc is a setting, never a file of the session; its errors in a replay; another .csirc', async () => {
+    const csirc = async v => {
+      await page.click('#settings-btn');
+      await page.waitForSelector('#settings[open]');
+      await page.fill('#set-csirc', v);
+      await page.click('#settings .actions .btn.primary');
+      await page.waitForFunction(() => !document.getElementById('settings').open);
+      await waitStatus('ready', 60000);
+    };
+    try {
+      await csirc('(display "from csirc" (current-error-port))');
+      await evalTo('(define cs-a 5)', /#;\d+> $/);
+      await savesOpen();
+      await savesSave('with csirc');
+      await savesMsg(/Saved “with csirc”/);
+      await savesClose();
+      // its record: the setting, and no ~/.csirc among the home files
+      const rec = await page.evaluate(() => new Promise((resolve, reject) => {
+        const r = indexedDB.open('chicken-repl', 1);
+        r.onsuccess = () => {
+          const g = r.result.transaction('payloads').objectStore('payloads').getAll();
+          g.onsuccess = () => {
+            const d = g.result.map(p => p.data).find(d => d.format === 'chicken-repl-session' && d.inputs &&
+                                                     d.inputs.some(e => e.t === '(define cs-a 5)'));
+            r.result.close();
+            resolve(d ? { csirc: d.settings.csirc, home: d.home.map(f => f.name) } : null);
+          };
+          g.onerror = () => reject(String(g.error));
+        };
+        r.onerror = () => reject(String(r.error));
+      }));
+      assert(rec && rec.csirc === '(display "from csirc" (current-error-port))' && !rec.home.includes('.csirc'),
+             'the record: ' + JSON.stringify(rec));
+      await page.click('#restart');
+      await waitStatus('ready', 60000);
+      await savesOpen();
+      await savesOpenRow('with csirc');
+      await waitTerm(/ran its 1 input again/, 30000);
+      await waitStatus('ready', 30000);
+      assert((await term()).includes('\n; ran its 1 input again; .csirc wrote errors\n'), 'replay: ' + JSON.stringify(await term()));
+      assert(!(await term()).includes('saved with another'), 'the same settings: ' + JSON.stringify(await term()));
+      await csirc('');
+      await savesOpen();
+      await savesOpenRow('with csirc');
+      await waitTerm(/ran its 1 input again\n/, 30000);
+      await waitStatus('ready', 30000);
+      const t = await term();
+      assert(t.includes('\n; it was saved with another .csirc or other csi arguments (see Settings); ' +
+                        'this interpreter uses the current ones\n'), 'other settings: ' + JSON.stringify(t));
+      assert(!t.includes('wrote errors'), 'no .csirc now: ' + JSON.stringify(t));
+      await evalTo('cs-a', /\n5\n#;\d+> $/);
+    } finally {
+      if (await page.evaluate(() => localStorage.getItem('chicken-repl.csirc'))) await csirc('');
+    }
+  });
+
   await check(P + 'saves: name collision, rename, delete and undo', async () => {
     await savesOpen();
     await savesSave('Second');
@@ -3124,6 +3298,11 @@ async function runBrowser(name) {
     assert(k >= 0 && await nbCell(k).getAttribute('data-stale') === 'true' && /nb out/.test(await nbOut(k)), 'stale output');
     const ls = await page.evaluate(() => [localStorage.getItem('chicken-repl.notebook'), localStorage.getItem('chicken-repl.notebook.origin')]);
     assert(/nb out/.test(ls[0]) && JSON.parse(ls[1]).name === 'nb1', 'the autosave and its origin: ' + ls[1]);
+    // the keys are those an older page kept (saved-data/localStorage.json:
+    // the settings, the history, the autosave and its origin)
+    const keys = await page.evaluate(() => Object.keys(localStorage));
+    const missing = Object.keys(JSON.parse(fs.readFileSync(savedData('localStorage.json'), 'utf8'))).filter(k => !keys.includes(k));
+    assert(!missing.length, 'localStorage lacks ' + missing.join(', ') + ': ' + keys.join(', '));
     await page.reload();
     await page.click('#tab-notebook');
     await page.waitForFunction(() => /Restored/.test(document.getElementById('nb-notice-text').textContent));
@@ -3173,6 +3352,7 @@ async function runBrowser(name) {
       assert(await f.getAttribute('#saves-save', 'aria-disabled') === 'true', mode + ': Save disabled');
       if (mode === 'blocked') {
         const [dl] = await Promise.all([f.waitForEvent('download'), f.click('#saves-download')]);
+        assert(/^[^/]+\.chicken-session\.json$/.test(dl.suggestedFilename()), 'file name ' + dl.suggestedFilename());
         const file = await dl.path();
         const json = JSON.parse(fs.readFileSync(file, 'utf8'));
         assert(json.format === 'chicken-repl-session', 'downloaded: ' + json.format);
@@ -3744,7 +3924,8 @@ async function runBrowser(name) {
 
   // ---- the notebook given kernel events made up, and its saves (a context of its own)
   //
-  // nb-kernel.js's create() is wrapped to keep the notebook's options, so
+  // nb-kernel.js's create() (WasmWeb.NotebookKernel's, which the
+  // notebook takes) is wrapped to keep the notebook's options, so
   // that a check can give its onCell events no kernel sends today
   // (values that are no list, an error that is no object, frames with
   // fields missing, a display of size 0); the notebook's
@@ -3754,8 +3935,8 @@ async function runBrowser(name) {
     const cx = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
     await cx.addInitScript(() => {
       let K;
-      Object.defineProperty(window, 'ChickenNotebookKernel', {
-        configurable: true, get: () => K,
+      Object.defineProperty(window.WasmWeb = {}, 'NotebookKernel', {
+        configurable: true, enumerable: true, get: () => K,
         set(k) { K = Object.assign({}, k, { create(o) { window.nbKernelOpts = o; return k.create(o); } }); },
       });
       const IO = window.IntersectionObserver;
@@ -3890,6 +4071,51 @@ async function runBrowser(name) {
              'last here:BUTTON:In[90]:1:(g)   <--', 'rows: ' + rows.join('|'));
     });
 
+    // (the endings that are ok are engine-page.js's okEndings; the frames
+    // hidden and the text of no values, lang-scheme.js's)
+    await check(P + 'notebook: a cell or callback that called reset ends ok, with its note', async () => {
+      await madeUp({ type: 'start', count: 92 }, { type: 'done', status: 'reset' });
+      const cellNote = (await fOut('.nb-note')).join('|');
+      assert(await fStatus() === 'ok' && cellNote === 'The cell called reset.', 'the cell: ' + await fStatus() + ' ' + cellNote);
+      await madeUp({ type: 'async', op: 'start' }, { type: 'async', op: 'done', status: 'reset' });
+      const notes = (await fOut('.nb-note')).join('|');
+      assert(await fStatus() === 'ok' && notes === 'The cell called reset.|A callback called reset.',
+             'a callback: ' + await fStatus() + ' ' + notes);
+      await madeUp({ type: 'start', count: 93 }, { type: 'done', status: 'killed' });
+      assert(await fStatus() === 'error' && (await fOut('.nb-note.bad')).join() === 'The kernel was restarted while this cell ran.',
+             'another ending is no reset: ' + await fStatus());
+    });
+
+    await check(P + 'notebook: the call history hides syntax frames until asked; the last frame stays', async () => {
+      await madeUp({ type: 'start', count: 94 }, { type: 'done', status: 'error', error: { text: 'Error: deep',
+        chain: [{ where: '<syntax>', form: '(m 1)' }, { where: 'In[94]:1', form: '(f 1)' }, { where: '<syntax>', form: '(m 2)' }] } });
+      const sel = `#nb-cells > li:nth-child(${fi + 1}) .nb-trace`;
+      const seen = () => g.$eval(sel, d => [[...d.querySelectorAll('li .form')].map(e => e.textContent).join('|'),
+                                            d.querySelector('button.all').textContent]);
+      const toggle = () => g.$eval(sel + ' button.all', b => b.click());
+      assert((await seen()).join('#') === '(f 1)|(m 2)   <--#Show all 3 frames', 'hidden: ' + await seen());
+      await toggle();
+      assert((await seen()).join('#') === '(m 1)|(f 1)|(m 2)   <--#Hide syntax frames', 'all: ' + await seen());
+      await toggle();
+      assert((await seen()).join('#') === '(f 1)|(m 2)   <--#Show all 3 frames', 'hidden again: ' + await seen());
+    });
+
+    await check(P + 'notebook: a JavaScript cell of no values says "; no values" as a Scheme cell does', async () => {
+      const li = g.locator('#nb-cells > li').nth(fi);
+      await li.focus();
+      await g.keyboard.press('l');
+      assert(await li.getAttribute('data-lang') === 'js', 'made JavaScript: ' + await li.getAttribute('data-lang'));
+      try {
+        await madeUp({ type: 'start', count: 95 }, { type: 'done', status: 'ok', values: [] });
+        const v = await g.$$eval(`#nb-cells > li:nth-child(${fi + 1}) .nb-value`, l => l.map(e => e.className + ':' + e.textContent + ':' + e.hidden));
+        assert(await fStatus() === 'ok' && v.join('|') === 'nb-value none:; no values:false', 'shown: ' + v.join('|'));
+      } finally {
+        await li.focus();
+        await g.keyboard.press('l');
+      }
+      assert(await li.getAttribute('data-lang') === 'scheme', 'Scheme again: ' + await li.getAttribute('data-lang'));
+    });
+
     await check(P + 'notebook: a display of size 0 is an empty output, not one too large', async () => {
       await madeUp({ type: 'start', count: 91 }, { type: 'display', mime: 'image/png', size: 0, id: null },
                    { type: 'display', mime: 'image/png', size: 5 * 1048576, id: null }, { type: 'done', status: 'ok', values: null });
@@ -3954,6 +4180,67 @@ async function runBrowser(name) {
     assert(/served over HTTP/.test(await f.textContent('#nb-notice-text')) && await f.isVisible('#nb-notice'),
            'notice: ' + await f.textContent('#nb-notice-text'));
     await f.close();
+  });
+
+  // (WasmWeb.page's are functions; ChickenPage, its old name, has the values)
+  await check(P + 'from file:// WasmWeb.page\'s unavailable() and unavailableDetail() say why, as ChickenPage\'s values do', async () => {
+    const f = await context.newPage();
+    f.on('pageerror', e => errors.push('file:// page API pageerror: ' + e.message));
+    await f.goto('file://' + path.join(webDir, 'index.html'));
+    await f.waitForFunction(() => document.getElementById('status').dataset.state === 'error', null, { timeout: 10000 });
+    const r = await f.evaluate(() => ({ now: [WasmWeb.page.unavailable(), WasmWeb.page.unavailableDetail()],
+                                        old: [ChickenPage.unavailable, ChickenPage.unavailableDetail] }));
+    assert(/served over HTTP/.test(r.now[0]) && !r.now[0].includes('\n'), 'unavailable(): ' + r.now[0]);
+    assert(r.now[1].startsWith(r.now[0] + '\n') && /file:\/\/ URLs/.test(r.now[1]), 'unavailableDetail(): ' + r.now[1]);
+    assert(JSON.stringify(r.old) === JSON.stringify(r.now), 'ChickenPage: ' + JSON.stringify(r.old));
+    await f.close();
+  });
+
+  // The console in another engine's words: its notes are "-- text", and
+  // without the engine's httpHint, uploadHint, engineNoun and
+  // initFileName the page's own texts stand (the plugin registered is
+  // CHICKEN's with those changed)
+  await check(P + 'the console in another engine\'s words: its notes, and the page\'s texts without its hints', async () => {
+    const other = async f => f.addInitScript(() => {
+      const W = window.WasmWeb || (window.WasmWeb = {});
+      W.register = p => {
+        const c = Object.assign({}, p.console, { formatNote: t => '-- ' + t, httpHint: undefined, buildHint: undefined,
+                                                 uploadHint: undefined });
+        const b = Object.assign({}, p.brand, { engineNoun: undefined, initFileName: undefined });
+        W.plugin = Object.freeze(Object.assign({}, p, { console: Object.freeze(c), brand: Object.freeze(b) }));
+        return W.plugin;
+      };
+    });
+    const f = await context.newPage();
+    const errs = [];
+    f.on('pageerror', e => errs.push('pageerror: ' + e.message));
+    await other(f);
+    await f.goto('file://' + path.join(webDir, 'index.html'));
+    await f.waitForFunction(() => document.getElementById('status').dataset.state === 'error', null, { timeout: 10000 });
+    await f.waitForFunction(() => /URLs\.\n$/.test(document.getElementById('term').textContent), null, { timeout: 10000 });
+    const r = await f.evaluate(() => ({ term: document.getElementById('term').textContent,
+                                        notice: document.getElementById('notice-text').textContent,
+                                        now: [WasmWeb.page.unavailable(), WasmWeb.page.unavailableDetail()],
+                                        hint: WasmWeb.page.HTTP_HINT }));
+    const want = { term: '-- This page must be served over HTTP.\n-- Browsers do not run workers or fetch .wasm files from file:// URLs.\n',
+                   notice: 'This page must be served over HTTP.',
+                   now: ['This page must be served over HTTP.',
+                         'This page must be served over HTTP.\nBrowsers do not run workers or fetch .wasm files from file:// URLs.'],
+                   hint: 'This page must be served over HTTP.' };
+    assert(JSON.stringify(r) === JSON.stringify(want), 'file://: ' + JSON.stringify(r));
+    await f.close();
+    // served: an upload's note has no hint
+    const g = await context.newPage();
+    g.on('pageerror', e => errs.push('pageerror: ' + e.message));
+    await other(g);
+    await g.goto(base + 'index.html');
+    await g.waitForFunction(() => document.getElementById('status').dataset.state === 'ready', null, { timeout: 60000 });
+    await g.setInputFiles('#upload', { name: 'n.txt', mimeType: 'text/plain', buffer: Buffer.from('abc') });
+    await g.waitForFunction(() => /n\.txt/.test(document.getElementById('term').textContent), null, { timeout: 10000 });
+    const t = await g.$eval('#term', e => e.textContent);
+    assert(/\n-- uploaded n\.txt \(3 bytes\)\n$/.test(t), 'upload note: ' + JSON.stringify(t.slice(-200)));
+    await g.close();
+    assert(!errs.length, errs.join('\n'));
   });
 
   if (!dual) {

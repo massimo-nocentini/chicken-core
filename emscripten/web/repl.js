@@ -1,4 +1,4 @@
-/* repl.js - the CHICKEN Scheme REPL page (index.html)
+/* repl.js - the REPL page (index.html)
  *
  * Copyright (c) 2026, The CHICKEN Team
  * All rights reserved.
@@ -24,52 +24,70 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* The page side of the REPL (index.html): owns the csi worker
- * (repl-worker.js, see there for the message protocol) and the compiler
- * worker (compiler-worker.js), renders output, and handles input,
- * history, Stop, uploads and settings.  No dependencies but states.js
- * (the run states and lazy commands) and engine-page.js (what it knows
- * of csi: its prompt, its arguments and .csirc, the page's names and
- * texts), loaded before it: without either, the console says so and
- * does not start.
+/* The page side of the REPL (index.html): owns the interpreter's
+ * worker (the engine's workerScript, repl-worker.js: see there for the
+ * message protocol) and the compiler worker (compiler-worker.js),
+ * renders output, and handles input, history, Stop, uploads and
+ * settings.  No dependencies but states.js (the run states and lazy
+ * commands) and engine-page.js (what it knows of the engine: its
+ * prompt, its arguments and init file, the page's names and texts),
+ * loaded before it: without either, the console says so and does not
+ * start.
  *
- * - The .wasm is compiled once here and handed to every csi worker, so
- *   Restart only instantiates.
+ * - The .wasm is compiled once here and handed to every interpreter's
+ *   worker, so Restart only instantiates.
  * - Output is buffered and rendered once per animation frame, then acked
- *   to the worker (which pauses csi above 1 MB unacked).  A hidden page
- *   gets no frames: it acks output as it comes, and keeps only what the
- *   terminal would show of it.
+ *   to the worker (which pauses the interpreter above 1 MB unacked).  A
+ *   hidden page gets no frames: it acks output as it comes, and keeps
+ *   only what the terminal would show of it.
  * - Stop always posts "interrupt".  If the worker then stays silent for
  *   3 s while evaluating (a long primitive that never yields), it is
  *   terminated and a fresh one started.
- * - Output that comes while csi waits at its prompt (a call from
- *   JavaScript run there, a timer's console.log) goes on a line of its
+ * - Output that comes while the interpreter waits at its prompt (a
+ *   callback run there, a timer's console.log) goes on a line of its
  *   own, and the prompt is printed again after it: the page knows that
- *   csi waits at a prompt from the prompt it printed last, not from the
- *   end of the transcript.
- * - csi prints a lazy stream as its elements arrive (webio.scm): while
- *   it does, Pause, Next and Go on (and Enter on an empty line: Pause,
- *   or Next when paused) post "lazy" commands to it.
+ *   the interpreter waits at a prompt from the prompt it printed last
+ *   (the engine's detectPrompt), not from the end of the transcript.
+ * - The interpreter may print a lazy stream as its elements arrive:
+ *   while it does, Pause, Next and Go on (and Enter on an empty line:
+ *   Pause, or Next when paused) post "lazy" commands to it.
+ * - The page's notes in the console, and the messages that stop it, are
+ *   in the engine's words: formatNote(text) makes a note (a comment of
+ *   the interpreter's language), the texts name the interpreter and its
+ *   init file as the engine's brand does (engineNoun, initFileName), and
+ *   what to do comes from its console (httpHint, buildHint(kind,
+ *   build), uploadHint(name)).
  * - Settings, history and the theme live in localStorage when available;
  *   everything works without it (a build chosen in the Settings then
  *   goes in ?arch=).
- * - A page may have the modules of two architectures (make wasm
- *   WASM_WEB_ARCHS="wasm64 wasm32"): it runs the first one this browser
+ * - A page may have the modules of two architectures (its meta
+ *   wasm-builds lists them): it runs the first one this browser
  *   supports (or the one ?arch= or the Settings ask for), and every
  *   worker loads that one's modules (see "the build" below).
- * - window.ChickenPage gives the Notebook tab (notebook.js) the settings,
- *   the storage, the compiled .wasm, the uploads and the engine; the
- *   page sends it "ID:tab" and "ID:settings" events, ID the engine's
- *   ("chicken").
+ * - The page's scripts meet in the global WasmWeb: the modules
+ *   (WasmWeb.States, SessionStore, PackageCheck, JsLexer, NotebookLib,
+ *   PercentFormat, LangJs and NotebookKernel, each also under its old
+ *   global name: ChickenWebStates, ...), the engine (WasmWeb.plugin,
+ *   engine-page.js), the page API this script gives (WasmWeb.page; also
+ *   window.ChickenPage, its old name, where unavailable and
+ *   unavailableDetail are values, not functions) and the extensions of
+ *   the optional scripts (WasmWeb.extensions: saves, sessions.js's, and
+ *   packages, packages.js's; also window.ChickenSaves and
+ *   ChickenPackages).
+ * - WasmWeb.page gives the Notebook tab (notebook.js) the settings, the
+ *   storage, the compiled .wasm, the uploads, the architecture of the
+ *   build running (ARCH), why nothing can run (unavailable() and
+ *   unavailableDetail(), or null) and the engine; the page sends it
+ *   "ID:tab" and "ID:settings" events, ID the engine's.
  * - Packages of compiled extensions (packages.js) are loaded and checked
- *   once in the page; every csi worker gets their files at its start
- *   (after those being loaded are), and a running one those loaded
+ *   once in the page; every interpreter's worker gets their files at its
+ *   start (after those being loaded are), and a running one those loaded
  *   later.
  * - Named saves of the console (transcript, inputs, files) are kept in
- *   IndexedDB by sessions.js; opening one starts a fresh csi and runs its
- *   finished inputs again (see "saved sessions" below).  The heap of an
- *   interpreter is never saved, nor subdirectories of its home, its open
- *   ports and threads, the history or the Settings. */
+ *   IndexedDB by sessions.js; opening one starts a fresh interpreter and
+ *   runs its finished inputs again (see "saved sessions" below).  The
+ *   heap of an interpreter is never saved, nor subdirectories of its
+ *   home, its open ports and threads, the history or the Settings. */
 
 (function () {
   'use strict';
@@ -77,7 +95,8 @@
   // Without states.js or engine-page.js (a page script that did not
   // load) the console cannot start: it says so in place of the loading
   // text, as the notebook does (notebook.js)
-  if (!window.ChickenWebStates || !window.ChickenEnginePage) {
+  const W = window.WasmWeb || {};
+  if (!W.States || !W.plugin) {
     document.getElementById('term').textContent =
       '; a page script did not load (states.js / engine-page.js). Reload the page.';
     document.getElementById('status').dataset.state = 'error';
@@ -85,10 +104,12 @@
     return;
   }
   // the worker's states, and the commands of its lazy messages
-  const { RUNNING, WAITING, BUSY, EXITED, SLEEPING, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } =
-    window.ChickenWebStates;
-  // the engine: csi (engine-page.js)
-  const E = window.ChickenEnginePage;
+  const { RUNNING, WAITING, BUSY, EXITED, SLEEPING, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } = W.States;
+  // the engine (engine-page.js)
+  const E = W.plugin;
+  // an extension of an optional script (WasmWeb.extensions), or null:
+  // sessions.js's saves load after this script
+  const extension = name => (W.extensions && W.extensions[name]) || null;
   const TERM_LINES = 20000;             // terminal scrollback cap,
   const TERM_CHARS = 2000000;           // also for output without newlines
   const HISTORY_MAX = 500;
@@ -96,9 +117,19 @@
   const HOME = '/home/web_user/';
   // how long an interpreter starting waits for the packages being loaded
   const PACKAGE_WAIT_MS = 8000;
-  const PROMPT_END = E.console.promptEnd;         // "#;3> ", in a module "#;m:3> " (csi.scm)
+  // the engine's prompt, ending the output, and whether a state message
+  // says it waits at the prompt the output ends with: an engine without
+  // them has no prompt in its output
+  const PROMPT_END = E.console.promptEnd || null;
+  const promptEnds = text => !!PROMPT_END && PROMPT_END.test(text);
+  const promptOf = text => ((PROMPT_END && PROMPT_END.exec(text)) || [''])[0];
+  const detectPrompt = E.console.detectPrompt || (() => null);
+  // a note of the page in the console, as the engine writes one (a
+  // comment); the interpreter and its init file in the page's texts
+  const formatNote = E.console.formatNote || (t => t);
+  const NOUN = E.brand.engineNoun || E.brand.name, INIT_FILE = E.brand.initFileName || null;
 
-  // the meta tags of the page, without the engine's prefix ("chicken-")
+  // the meta tags of the page, without the engine's prefix (metaPrefix)
   const meta = name => (document.querySelector('meta[name="' + E.metaPrefix + name + '"]') || {}).content || '';
   const BUILD = meta('build');
   const Q = BUILD && BUILD.indexOf('@') < 0 ? '?v=' + encodeURIComponent(BUILD) : '';
@@ -151,7 +182,7 @@
   }
 
   const touch = matchMedia('(pointer: coarse)').matches;
-  // the engine's (E.settings: .csirc and csi's arguments), then the page's
+  // the engine's (E.settings), then the page's
   const settings = {
     ...Object.fromEntries(E.settings.map(f => [f.id, loadSetting(f)])),
     sliceMs: Number(store.get('sliceMs', '50')) || 50,
@@ -169,14 +200,13 @@
 
   // ---- the build
 
-  // The builds of the page (make wasm WASM_WEB_ARCHS=...), "ARCH:EH:ABI"
-  // each in the chicken-wasm-builds meta tag: the first one's modules
-  // are beside the page, another's in a directory named after its
-  // architecture.  EH is how setjmp/longjmp were built (WASM_SJLJ):
-  // exnref, legacy or none.  ABI, only in a build with dynamic loading
-  // (WASM_DYLINK), picks a package's build for it (packages.js).  A page
-  // without the tag has the one build of the chicken-wasm-arch and
-  // chicken-wasm-eh tags.
+  // The builds of the page, "ARCH:EH:ABI" each in the wasm-builds meta
+  // tag: the first one's modules are beside the page, another's in a
+  // directory named after its architecture.  EH is how setjmp/longjmp
+  // were built: exnref, legacy or none.  ABI, only in a build with
+  // dynamic loading, picks a package's build for it (packages.js).  A
+  // page without the tag has the one build of the wasm-arch and wasm-eh
+  // tags.
   const BUILDS = (() => {
     const l = [], words = meta('wasm-builds').split(/\s+/).filter(w => w && w.indexOf('@') < 0);
     words.forEach((w, i) => {
@@ -188,14 +218,13 @@
   })();
   const PREFER = ['wasm64', 'wasm32'];     // the order of the automatic choice
 
-  // A wasm64 build needs memory64 in the engine, and one made with
-  // WASM_SJLJ=wasm (the default on wasm64) or wasm-legacy (the default
-  // on wasm32) the exception handling instructions it uses: without them
-  // the modules fail to compile.  Each probe module has just the
-  // feature: a 64-bit memory, an empty try_table (exnref), an empty
-  // legacy try.  A feature is probed only when a build that needs it is
-  // considered: Firefox may warn about a module with the deprecated try,
-  // even a probe.
+  // A wasm64 build needs memory64 in the engine, and one whose exception
+  // handling is WebAssembly's (its eh exnref or legacy) the instructions
+  // it uses: without them the modules fail to compile.  Each probe
+  // module has just the feature: a 64-bit memory, an empty try_table
+  // (exnref), an empty legacy try.  A feature is probed only when a
+  // build that needs it is considered: Firefox may warn about a module
+  // with the deprecated try, even a probe.
   const HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];   // magic, version
   const FUNC = [0x01, 0x04, 0x01, 0x60, 0x00, 0x00,                  // type: [] -> []
                 0x03, 0x02, 0x01, 0x00];                             // one function
@@ -229,29 +258,34 @@
     if (b.eh === 'exnref') return 'Chrome or Edge 137, Firefox 131, Safari 18.4 or later';
     return 'Chrome or Edge 95, Firefox 100, Safari 15.4 or later';
   }
-  // why this browser cannot run the page's only build b, and what to do
+  // the other build to make, for build b that needs feature kind (of
+  // PROBES), as the engine says (buildHint): ', or a build made with
+  // "COMMAND"', or nothing
+  function buildRemedy(kind, b) {
+    const h = E.console.buildHint ? E.console.buildHint(kind, b) : null;
+    return h ? ', or a build made with "' + h + '"' : '';
+  }
+  // why this browser cannot run the page's only build b, and what to do:
+  // [line]
   function missingFeature(b, miss) {
     const exnref = b.eh === 'exnref';
     if (miss.includes('memory64'))
-      return '; this browser does not support 64-bit WebAssembly (memory64), which this build needs.\n' +
-        '; Use Chrome or Edge ' + (exnref ? 137 : 133) + ', Firefox 134 or later, or a build made with "make wasm WASM_ARCH=wasm32".';
+      return ['this browser does not support 64-bit WebAssembly (memory64), which this build needs.',
+              'Use Chrome or Edge ' + (exnref ? 137 : 133) + ', Firefox 134 or later' + buildRemedy('memory64', b) + '.'];
     if (miss.includes('exnref'))
-      return '; this browser does not support WebAssembly exception handling with exnref, which this build needs.\n' +
-        (b.arch === 'wasm64'
-         ? '; Use Chrome or Edge 137, Firefox 134 or later, or a build made with "make wasm WASM_SJLJ=wasm-legacy".'
-         : '; Use Chrome or Edge 137, Firefox 131, Safari 18.4 or later, or a build made with ' +
-           '"make wasm WASM_ARCH=wasm32 WASM_SJLJ=wasm-legacy".');
-    return '; this browser does not support WebAssembly exception handling, which this build needs.\n' +
-      '; Use ' + browsersFor(b) + ', or a build made with "make wasm ' +
-      (b.arch === 'wasm32' ? 'WASM_ARCH=wasm32 ' : '') + 'WASM_SJLJ=emscripten".';
+      return ['this browser does not support WebAssembly exception handling with exnref, which this build needs.',
+              'Use ' + (b.arch === 'wasm64' ? 'Chrome or Edge 137, Firefox 134' : 'Chrome or Edge 137, Firefox 131, Safari 18.4') +
+              ' or later' + buildRemedy('exnref', b) + '.'];
+    return ['this browser does not support WebAssembly exception handling, which this build needs.',
+            'Use ' + browsersFor(b) + buildRemedy('legacy', b) + '.'];
   }
 
   // The build to run: the one ?arch= in the URL asks for, else the one
   // chosen in the Settings (on a page with several builds), if this
   // browser can run it; else, as with "auto" for either, the first in
   // PREFER order it can run.  Returns {build, notes, missing}: build is
-  // null when it can run none (missing then says why), notes explain
-  // the choice.
+  // null when it can run none (missing then says why, [line]), notes
+  // explain the choice (notes of the page).
   function choose(urlArch, setArch) {
     const inUrl = urlArch != null && urlArch !== '';
     const want = inUrl ? (urlArch === 'auto' ? null : urlArch)
@@ -262,16 +296,16 @@
     if (want != null) {
       const b = BUILDS.find(x => x.arch === want);
       if (!b)
-        notes.push('; ignoring ' + how + ': this page has ' +
+        notes.push('ignoring ' + how + ': this page has ' +
                    (BUILDS.length > 1 ? 'the ' + BUILDS.map(x => x.arch).join(' and ') + ' builds.'
                     : 'only the ' + BUILDS[0].arch + ' build.'));
       else if (lacks(b).length) {
-        notes.push('; ignoring ' + how + ': this browser lacks ' + featureList(lacks(b)) +
+        notes.push('ignoring ' + how + ': this browser lacks ' + featureList(lacks(b)) +
                    ', which the ' + b.arch + ' build needs.');
         refused = b;
       } else {
         build = b;
-        if (BUILDS.length > 1) notes.push('; running the ' + b.arch + ' build, as ' + how + ' asks.');
+        if (BUILDS.length > 1) notes.push('running the ' + b.arch + ' build, as ' + how + ' asks.');
       }
     }
     if (build) return { build, notes, missing: null };
@@ -282,16 +316,16 @@
       fails.push({ b, miss });
     }
     if (build && fails.length)
-      notes.push(fails[0].b === refused ? '; running the ' + build.arch + ' build instead.'
-                 : '; running the ' + build.arch + ' build: this browser lacks ' + featureList(fails[0].miss) +
+      notes.push(fails[0].b === refused ? 'running the ' + build.arch + ' build instead.'
+                 : 'running the ' + build.arch + ' build: this browser lacks ' + featureList(fails[0].miss) +
                    ', which the ' + fails[0].b.arch + ' build needs.');
     if (build) return { build, notes, missing: null };
     return {
       build: null, notes,
       missing: BUILDS.length === 1 ? missingFeature(fails[0].b, fails[0].miss)
-        : '; this browser runs no build of this page: ' +
-          fails.map(({ b, miss }) => b.arch + ' needs ' + featureList(miss)).join('; ') + '.\n' +
-          '; Use ' + browsersFor(fails[fails.length - 1].b) + '.',
+        : ['this browser runs no build of this page: ' +
+           fails.map(({ b, miss }) => b.arch + ' needs ' + featureList(miss)).join('; ') + '.',
+           'Use ' + browsersFor(fails[fails.length - 1].b) + '.'],
     };
   }
 
@@ -302,12 +336,14 @@
   // (a choice there loads the page again with it).
   if (!store.works && BUILDS.length > 1 && (urlArch === 'auto' || BUILDS.some(b => b.arch === urlArch)))
     settings.arch = urlArch;
-  const HTTP_HINT = 'This page must be served over HTTP, for example with "make wasm-serve".';
-  // why nothing can run here, or null
+  // what to do on a page from file:// (the engine's command serves it)
+  const HTTP_HINT = E.console.httpHint || 'This page must be served over HTTP.';
+  // why nothing can run here, [line] (the first says it on its own), or
+  // null
   const LOCKOUT = location.protocol === 'file:'
-    ? '; ' + HTTP_HINT + '\n; Browsers do not run workers or fetch .wasm files from file:// URLs.'
+    ? [HTTP_HINT, 'Browsers do not run workers or fetch .wasm files from file:// URLs.']
     : typeof WebAssembly !== 'object' || typeof Worker !== 'function'
-    ? '; this browser lacks WebAssembly or Web Workers.'
+    ? ['this browser lacks WebAssembly or Web Workers.']
     : CHOICE.missing;
   // the build that runs; when none does, what a page with one build was
   // built for, and nothing on a page with several
@@ -415,19 +451,21 @@
       excess = 0;
     }
   }
-  function note(text) {                 // a page message on a line of its own
+  function note(text) {                 // a page message on a line of its own (formatNote)
     // (the text that says the interpreter is loading is no output)
     const lastText = pending.length ? pending[pending.length - 1].text
       : term.querySelector('.loading') ? '' : term.textContent;
-    emit('sys', (lastText && !lastText.endsWith('\n') ? '\n' : '') + text + '\n');
+    emit('sys', (lastText && !lastText.endsWith('\n') ? '\n' : '') + formatNote(text) + '\n');
   }
-  // the prompt again, after output that came while csi waited at it
+  // the prompt again, after output that came while the interpreter
+  // waited at it
   function reprompt() { emit('out', (tail.endsWith('\n') ? '' : '\n') + lastPrompt, false); }
 
   function outNode(text) {
-    // stdout, with csi's "#;N> " prompts dimmed
+    // stdout, with the engine's prompts (promptSplit, whose one group
+    // puts them at odd indices) dimmed
     const span = document.createElement('span');
-    const parts = text.split(E.console.promptSplit);   // one group: the prompts at odd indices
+    const parts = E.console.promptSplit ? text.split(E.console.promptSplit) : [text];
     for (let i = 0; i < parts.length; i++) {
       if (!parts[i]) continue;
       if (i % 2) {
@@ -513,7 +551,7 @@
     }
   }
 
-  // Empties the terminal, but for the prompt that csi waits at
+  // Empties the terminal, but for the prompt that the interpreter waits at
   function clearTerm() {
     pending = [];
     pendingChars = 0;
@@ -532,24 +570,25 @@
   // ---- status
 
   let worker = null, gen = 0, ready = false, alive = false, state = null;
-  let lazy = false;                     // csi prints a lazy stream
+  let lazy = false;                     // the interpreter prints a lazy stream
   let msgs = 0, watchdog = 0, eofSent = false;   // msgs: messages from the worker
   const reqs = new Map();
   let reqId = 0;
 
-  // saved sessions (session-store.js; sessions.js has the dialog)
-  const SS = window.ChickenSessionStore || null;
+  // saved sessions (session-store.js, with the engine's names, none
+  // when it has no sessions; sessions.js has the dialog)
+  const SS = W.SessionStore && E.sessions ? W.SessionStore.create(E.sessions) : null;
   const ilog = SS ? SS.createInputLog() : null;   // the inputs of this interpreter
   // consoleGen counts the changes a save would keep; cleanGen is its
   // value when the console was last saved or opened
   let consoleGen = 0, cleanGen = 0, spawned = false;
   let origin = null;                    // {id, rev, name}: the saved state it was saved to or opened from
   let replay = null;                    // a saved session's inputs being run again (see replayStep)
-  const saveProviders = new Map();      // kind -> provider (ChickenPage.provideSaves)
+  const saveProviders = new Map();      // kind -> provider (WasmWeb.page.provideSaves)
 
-  // promptUp: csi waits at a prompt, and has had no input since;
-  // lastPrompt: that prompt ("#;3> "), printed again after the output
-  // that comes there
+  // promptUp: the interpreter waits at a prompt, and has had no input
+  // since; lastPrompt: that prompt, printed again after the output that
+  // comes there
   let promptUp = false, lastPrompt = '';
   const atPrompt = () => promptUp;
 
@@ -592,7 +631,7 @@
   }
   function hideNotice() { $('notice').hidden = true; }
 
-  // ---- the csi worker
+  // ---- the interpreter's worker
 
   let replModuleP = null;
   function compileWasm(url) {
@@ -623,7 +662,7 @@
     if (replay) {                       // Restart, the watchdog, Settings, exit, crash
       const r = replay;
       replay = null;
-      note('; replay stopped at input ' + r.i + ' of ' + r.n);
+      note('replay stopped at input ' + r.i + ' of ' + r.n);
     }
     gen++;
     clearTimeout(watchdog);
@@ -643,21 +682,24 @@
     ackChars = 0;
   }
 
-  function fatal(msg) {
+  // lines: why the console stops, a note each (the first, to its first
+  // line break, is also the notice)
+  function fatal(lines) {
     kill();
     setStatus('error', 'unavailable');
     setInputEnabled(false);
-    note(msg);
-    showNotice(msg.split('\n')[0].replace(/^; /, ''));
+    for (const l of lines) note(l);
+    showNotice(lines[0].split('\n')[0]);
   }
 
   // opts: {files: [{name, data}] written to the home directory after the
   // uploads (not kept as uploads: Restart drops them, as it drops the
-  // files csi writes), quiet: not a change of the console (an open),
-  // packages: wait for all the packages being loaded (a replay)}.
+  // files the interpreter writes), quiet: not a change of the console
+  // (an open), packages: wait for all the packages being loaded (a
+  // replay)}.
   // The files of the packages loaded go under /packages, after those
   // being loaded are, for PACKAGE_WAIT_MS at most: a package loaded
-  // later goes into the running csi (see packages.js).
+  // later goes into the running interpreter (see packages.js).
   async function spawn(opts) {
     opts = opts || {};
     if (unavailable) return;
@@ -678,7 +720,7 @@
       // the notebook's say, is kept)
       mod = await replModule();
     } catch (e) {
-      if (g === gen) fatal('; could not load ' + DIR + E.wasmName + ': ' + ((e && e.message) || e) + '\n; ' + HTTP_HINT);
+      if (g === gen) fatal(['could not load ' + DIR + E.wasmName + ': ' + ((e && e.message) || e), HTTP_HINT]);
       return;
     }
     if (g !== gen) return;
@@ -690,17 +732,17 @@
     }
     let w;
     try { w = new Worker(workerUrl(E.workerScript)); }
-    catch (e) { fatal('; could not start the worker: ' + ((e && e.message) || e) + '\n; ' + HTTP_HINT); return; }
+    catch (e) { fatal(['could not start the worker: ' + ((e && e.message) || e), HTTP_HINT]); return; }
     worker = w;
     w.onmessage = e => { if (g === gen) onWorker(e.data); };
     w.onerror = e => {
       if (g !== gen) return;
       e.preventDefault();
-      fatal('; the interpreter worker failed: ' + ((e && e.message) || 'could not load ' + E.workerScript) + '\n; ' + HTTP_HINT);
+      fatal(['the interpreter worker failed: ' + ((e && e.message) || 'could not load ' + E.workerScript), HTTP_HINT]);
     };
-    w.onmessageerror = () => { if (g === gen) fatal('; a message from the interpreter could not be decoded'); };
+    w.onmessageerror = () => { if (g === gen) fatal(['a message from the interpreter could not be decoded']); };
     if (pk) pk.applied('console');
-    // (with csi's arguments and .csirc)
+    // (with the engine's settings: its arguments, its init file)
     w.postMessage(E.console.initMessage({
       type: 'init',
       files: [...(pk ? pk.files() : []),
@@ -731,16 +773,16 @@
         if (CHOICE.notes.length && term.querySelector('.loading')) term.querySelector('.loading').remove();
         for (const t of CHOICE.notes) note(t);
         if (pk && pk.loaded().length)
-          note('; ' + (pk.loaded().length === 1 ? 'package ' : 'packages ') +
+          note((pk.loaded().length === 1 ? 'package ' : 'packages ') +
                pk.loaded().map(p => p.name + (p.version ? ' ' + p.version : '')).join(', ') + ' loaded (see Settings → Packages…)');
         // (a link may have added one without asking: same site)
         const linked = pk ? pk.loaded().filter(p => p.link) : [];
         if (linked.length)
-          note('; ' + someNames(linked.map(p => p.name)) + ' came with the link of this page, and ' +
+          note(someNames(linked.map(p => p.name)) + ' came with the link of this page, and ' +
                (linked.length === 1 ? 'is' : 'are') + ' kept: Settings → Packages… removes ' + (linked.length === 1 ? 'it' : 'them'));
       }
-      if (pk) for (const f of pk.failures('console')) note('; package ' + f.name + ' not loaded: ' + f.reason);
-      if (pk) for (const n of pk.pending()) note('; package ' + n + ' is still loading: csi gets it when it is ready');
+      if (pk) for (const f of pk.failures('console')) note('package ' + f.name + ' not loaded: ' + f.reason);
+      if (pk) for (const n of pk.pending()) note('package ' + n + ' is still loading: ' + NOUN + ' gets it when it is ready');
       if (replay) {                     // no input until it is done; Stop ends it
         setInputEnabled(false);
         $('stop').disabled = false;
@@ -754,7 +796,8 @@
       break;
     case 'output':
       if (replay) {
-        // hidden, but acked (the worker pauses csi above 1 MB unacked)
+        // hidden, but acked (the worker pauses the interpreter above 1 MB
+        // unacked)
         tail = (tail + m.text).slice(-64);
         // (output at the prompt, which it is still at: see reprompt)
         if (m.idle && promptUp && state === WAITING) tail = (tail + lastPrompt).slice(-64);
@@ -763,7 +806,7 @@
         break;
       }
       // output at the prompt (a callback's, a timer's) on a line of its own
-      if (promptUp && PROMPT_END.test(tail) && !m.text.startsWith('\n')) emit('out', '\n', false);
+      if (promptUp && promptEnds(tail) && !m.text.startsWith('\n')) emit('out', '\n', false);
       emit(m.fd === 2 ? 'err' : 'out', m.text, true);
       if (m.idle && promptUp && state === WAITING) reprompt();
       break;
@@ -771,24 +814,24 @@
       state = m.state;
       lazy = !!m.lazy;
       {                                 // at the prompt it just printed
-        const p = E.console.detectPrompt(m, tail);
+        const p = detectPrompt(m, tail);
         if (p) { promptUp = p.up; lastPrompt = p.text; }
       }
       lazyControls();
       if (state === WAITING && atPrompt() && ilog) ilog.prompt();
       if (replay) { replayStep(); break; }
       updateStatus();
-      if (state === WAITING && promptUp && !PROMPT_END.test(tail)) reprompt();
+      if (state === WAITING && promptUp && !promptEnds(tail)) reprompt();
       break;
     case 'exit':
       if (ilog) ilog.exited();
-      if (eofSent && m.code === 0) finished('; session ended', 'The session ended.');
-      else finished('; process exited (code ' + m.code + ')', 'csi exited with code ' + m.code + '.');
+      if (eofSent && m.code === 0) finished('session ended', 'The session ended.');
+      else finished('process exited (code ' + m.code + ')', NOUN + ' exited with code ' + m.code + '.');
       break;
     case 'crash':
       if (ilog) ilog.interrupted();
       emit('err', String(m.message).replace(/\n?$/, '\n'));
-      finished('; the interpreter crashed', 'The interpreter crashed.');
+      finished('the interpreter crashed', 'The interpreter crashed.');
       break;
     case 'ack': case 'file': case 'dir': case 'error': {
       const r = reqs.get(m.id);
@@ -808,8 +851,8 @@
       worker.postMessage(Object.assign({ id }, msg));
     });
   }
-  // the same, given up after ms (csi in a long primitive answers nothing;
-  // a late answer is then ignored)
+  // the same, given up after ms (an interpreter in a long primitive
+  // answers nothing; a late answer is then ignored)
   function requestT(msg, ms) {
     return new Promise((resolve, reject) => {
       if (!worker) { reject(new Error('the interpreter is not running')); return; }
@@ -831,10 +874,10 @@
     if (replay) {                       // the inputs before it stay run
       const r = replay;
       replay = null;
-      note('; replay stopped at input ' + r.i + ' of ' + r.n + '; the inputs before it were run (saving now keeps only those)');
+      note('replay stopped at input ' + r.i + ' of ' + r.n + '; the inputs before it were run (saving now keeps only those)');
       consoleGen++;                     // its saved copy has more: ask before replacing it
       // (an interrupt at a fresh prompt prints nothing: show the prompt)
-      const p = state === WAITING && (promptUp ? lastPrompt : (PROMPT_END.exec(tail) || [''])[0]);
+      const p = state === WAITING && (promptUp ? lastPrompt : promptOf(tail));
       if (p) emit('out', p, false);
       writeHome(r.home);
       setInputEnabled(true);
@@ -851,7 +894,7 @@
     clearTimeout(watchdog);
     watchdog = setTimeout(() => {
       if (g !== gen || msgs !== n0) return;
-      note('; interpreter restarted (state lost)');
+      note('interpreter restarted (state lost)');
       spawn();
     }, WATCHDOG_MS);
   }
@@ -861,7 +904,7 @@
     render();
     kill();                             // first: its note (a replay stopped) goes before this one
     // (not over the text that says the interpreter is loading)
-    if (term.textContent && !term.querySelector('.loading')) note('; restarting…');
+    if (term.textContent && !term.querySelector('.loading')) note('restarting…');
     spawn();
   }
 
@@ -870,9 +913,10 @@
     const atP = state === WAITING && atPrompt();
     if (atP && !confirm('End session?')) return;
     // An EOF may end the session: at a prompt, or one that waits in
-    // stdin while csi runs (or after an incomplete form) until its
-    // reader gets it.  One that answers a read ends that read only, and
-    // csi goes on: the next input says so (submit, replayStep).
+    // stdin while the interpreter runs (or after an incomplete form)
+    // until its reader gets it.  One that answers a read ends that read
+    // only, and the interpreter goes on: the next input says so (submit,
+    // replayStep).
     eofSent = true;
     promptUp = false;
     worker.postMessage({ type: 'input', text: '', eof: true });
@@ -915,9 +959,9 @@
     consoleGen++;
     line.value = '';
     autosize();
-    // csi is evaluating until the worker reports otherwise, which may be
-    // never: a long primitive does not yield (and then Stop needs the
-    // watchdog)
+    // the interpreter is evaluating until the worker reports otherwise,
+    // which may be never: a long primitive does not yield (and then Stop
+    // needs the watchdog)
     state = RUNNING;
     updateStatus();
   }
@@ -969,8 +1013,8 @@
       stop();
     } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && k === 's') {
       e.preventDefault();
-      if (window.ChickenSaves) window.ChickenSaves.open({ kind: 'console', mode: 'quick' });
-      else note('; saved sessions are not available: sessions.js did not load');
+      if (extension('saves')) extension('saves').open({ kind: 'console', mode: 'quick' });
+      else note('saved sessions are not available: sessions.js did not load');
     } else if (e.ctrlKey && !e.shiftKey && !e.altKey && k === 'l') {
       e.preventDefault();
       clearTerm();
@@ -997,7 +1041,10 @@
 
   // ---- uploads (button and drag and drop)
 
-  const uploadHooks = [];               // ChickenPage.onUpload (the notebook)
+  const uploadHooks = [];               // WasmWeb.page.onUpload (the notebook)
+  // how to load an uploaded file, after its note (the engine's
+  // uploadHint), or nothing
+  const useHint = name => (E.console.uploadHint ? ' — ' + E.console.uploadHint(name) : '');
   // {names, failed}: the files stored (every interpreter gets them, the
   // notebook's too), and those that could not be read, [{name, reason}]
   async function uploadFiles(files) {
@@ -1010,7 +1057,7 @@
       try { data = new Uint8Array(await f.arrayBuffer()); }
       catch (e) {
         const reason = String((e && e.message) || e);
-        note('; could not read ' + name + ': ' + reason);
+        note('could not read ' + name + ': ' + reason);
         failed.push({ name, reason });
         continue;
       }
@@ -1022,11 +1069,11 @@
         if (worker && ready) await request({ type: 'writeFile', path: HOME + name, data });
         else if (worker) worker.postMessage({ type: 'writeFile', id: ++reqId, path: HOME + name, data });
         // (with no worker, the next spawn writes it from uploads)
-        note('; uploaded ' + name + ' (' + data.length + ' bytes) — load it with ,l ' + name);
+        note('uploaded ' + name + ' (' + data.length + ' bytes)' + useHint(name));
       } catch (e) {
         // the file is in uploads, which every new interpreter is given
-        if (e.restarted) note('; uploaded ' + name + ' (' + data.length + ' bytes), for the new interpreter — load it with ,l ' + name);
-        else note('; upload of ' + name + ' failed: ' + e.message);
+        if (e.restarted) note('uploaded ' + name + ' (' + data.length + ' bytes), for the new interpreter' + useHint(name));
+        else note('upload of ' + name + ' failed: ' + e.message);
       }
     }
     return { names, failed };
@@ -1082,7 +1129,9 @@
     archSetting();
     dlg.showModal();
   });
-  $('set-packages').addEventListener('click', () => { if (pk) pk.open(); });
+  // (a page without packages has no button for them)
+  const setPackages = $('set-packages');
+  if (setPackages) setPackages.addEventListener('click', () => { if (pk) pk.open(); });
   dlg.addEventListener('close', () => {
     if (dlg.returnValue !== 'save') return;
     for (const f of E.settings) settings[f.id] = $(f.input).value;
@@ -1196,8 +1245,6 @@
     a.tabIndex = 0;
     $('copy').disabled = false;
   }
-  setDownload(null);
-  $('download').addEventListener('click', e => { if (!cUrl) e.preventDefault(); });
 
   async function compile() {
     if (unavailable) {                  // Ctrl+Enter bypasses the disabled button
@@ -1251,50 +1298,57 @@
     btn.disabled = false;
     cbusy = false;
   }
-  $('compile').addEventListener('click', compile);
-  // A compile that never ends (a looping macro) can only be stopped by
-  // replacing the worker; the next compile starts a fresh one.
-  $('ccancel').addEventListener('click', () => {
-    if (!cworker) return;
-    cworker.terminate();
-    cworker = null;
-    for (const r of creqs.values()) r({ ok: false, cancelled: true, code: null, log: '' });
-    creqs.clear();
-  });
-  $('src').addEventListener('keydown', e => {
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); compile(); }
-    else if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      e.target.setRangeText('  ', e.target.selectionStart, e.target.selectionEnd, 'end');
-    }
-  });
-  $('copy').addEventListener('click', async () => {
-    const b = $('copy');
-    try { await navigator.clipboard.writeText($('cout').textContent); b.textContent = 'Copied'; }
-    catch (e) {
-      const r = document.createRange();
-      r.selectNodeContents($('cout'));
-      const s = getSelection();
-      s.removeAllRanges();
-      s.addRange(r);
-      b.textContent = 'Selected';
-    }
-    setTimeout(() => { b.textContent = 'Copy'; }, 1500);
-  });
+
+  // (a page without the tab, of an engine without a compiler, has none
+  // of its controls)
+  if ($('compile')) {
+    setDownload(null);
+    $('download').addEventListener('click', e => { if (!cUrl) e.preventDefault(); });
+    $('compile').addEventListener('click', compile);
+    // A compile that never ends (a looping macro) can only be stopped by
+    // replacing the worker; the next compile starts a fresh one.
+    $('ccancel').addEventListener('click', () => {
+      if (!cworker) return;
+      cworker.terminate();
+      cworker = null;
+      for (const r of creqs.values()) r({ ok: false, cancelled: true, code: null, log: '' });
+      creqs.clear();
+    });
+    $('src').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); compile(); }
+      else if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        e.target.setRangeText('  ', e.target.selectionStart, e.target.selectionEnd, 'end');
+      }
+    });
+    $('copy').addEventListener('click', async () => {
+      const b = $('copy');
+      try { await navigator.clipboard.writeText($('cout').textContent); b.textContent = 'Copied'; }
+      catch (e) {
+        const r = document.createRange();
+        r.selectNodeContents($('cout'));
+        const s = getSelection();
+        s.removeAllRanges();
+        s.addRange(r);
+        b.textContent = 'Selected';
+      }
+      setTimeout(() => { b.textContent = 'Copy'; }, 1500);
+    });
+  }
 
   // ---- saved sessions (the dialog is sessions.js's, the format session-store.js's)
   //
   // A save keeps the transcript, the unsent line, the inputs sent to this
   // interpreter with how each ended (ilog), the uploads and the regular
-  // files at the top of the home directory; the .csirc and arguments are
-  // only recorded.  Not the heap: opening a session starts a fresh csi,
-  // shows the transcript and runs again, one at a time and with their
-  // output hidden, the inputs that had finished, which rebuilds the
-  // definitions; then the home files are written back.  An input that
-  // behaves differently the second time (random, the time, files) is not
-  // noticed beyond its errors being counted; "#N" history references
-  // shift when inputs were skipped; files the replay made that were not
-  // saved stay.
+  // files at the top of the home directory; the engine's settings (its
+  // init file, its arguments) are only recorded.  Not the heap: opening
+  // a session starts a fresh interpreter, shows the transcript and runs
+  // again, one at a time and with their output hidden, the inputs that
+  // had finished, which rebuilds the definitions; then the home files
+  // are written back.  An input that behaves differently the second
+  // time (random, the time, files) is not noticed beyond its errors
+  // being counted; "#N" history references shift when inputs were
+  // skipped; files the replay made that were not saved stay.
 
   const fmtDate = d => (SS ? SS.fmtDate(d) : new Date(d).toLocaleString());
   const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
@@ -1305,19 +1359,23 @@
   const sameBytes = (a, b) => !!a && !!b && a.length === b.length && a.every((x, i) => x === b[i]);
   const someNames = l => l.slice(0, 5).join(', ') + (l.length > 5 ? ' and ' + (l.length - 5) + ' more' : '');
 
+  // the files of the home directory a session never keeps (the engine's
+  // init file: a setting)
+  const SKIP_FILES = new Set((E.sessions && E.sessions.skipFiles) || []);
   // the regular files at the top of the home directory, but the uploads
-  // unchanged and .csirc: {files, note} (note: what was not saved, and why)
+  // unchanged and SKIP_FILES: {files, note} (note: what was not saved,
+  // and why)
   async function readHome() {
-    if (!alive) return { files: [], note: 'The files csi wrote were not saved: it had ended.' };
-    if (replay || !ready) return { files: [], note: 'The files csi wrote were not saved: it was starting or re-running inputs.' };
+    if (!alive) return { files: [], note: 'The files ' + NOUN + ' wrote were not saved: it had ended.' };
+    if (replay || !ready) return { files: [], note: 'The files ' + NOUN + ' wrote were not saved: it was starting or re-running inputs.' };
     let dir;
     try { dir = await requestT({ type: 'listDir', path: HOME }, 3000); }
     catch (e) {
-      return { files: [], note: e.message === 'timeout' ? 'csi was busy, so the files it wrote were not saved (uploads were).'
-               : 'The files csi wrote could not be read: ' + e.message + '.' };
+      return { files: [], note: e.message === 'timeout' ? NOUN + ' was busy, so the files it wrote were not saved (uploads were).'
+               : 'The files ' + NOUN + ' wrote could not be read: ' + e.message + '.' };
     }
     const L = SS.LIMITS;
-    const names = (dir.entries || []).filter(n => typeof n === 'string' && n !== '.' && n !== '..' && n !== '.csirc').sort();
+    const names = (dir.entries || []).filter(n => typeof n === 'string' && n !== '.' && n !== '..' && !SKIP_FILES.has(n)).sort();
     let bytes = 0, count = uploads.size;
     for (const d of uploads.values()) bytes += d.length;
     const files = [], odd = [], big = [], many = [];
@@ -1340,9 +1398,9 @@
     return { files, note: why.length ? 'Not saved from the home directory: ' + why.join('; ') + '.' : null };
   }
 
-  // level 0: everything; 1: without the files csi wrote and the start of
-  // the transcript; 2: without the transcript and files (when browser
-  // storage is too full for more)
+  // level 0: everything; 1: without the files the interpreter wrote and
+  // the start of the transcript; 2: without the transcript and files
+  // (when browser storage is too full for more)
   async function capture(level, cache) {
     // While a saved session's inputs run again, the input log holds only
     // those run so far and the home directory is not yet restored: what
@@ -1374,13 +1432,13 @@
     };
     const warnings = [];
     if (home.note) warnings.push(home.note);
-    if (r) warnings.push('csi was still running again the inputs of “' + r.name + '”: all of them are saved, ' +
+    if (r) warnings.push(NOUN + ' was still running again the inputs of “' + r.name + '”: all of them are saved, ' +
                          'with its files, and run again when it is opened.');
-    else if (isBusy()) warnings.push('csi was busy, so the unfinished input is skipped when the session is opened.');
+    else if (isBusy()) warnings.push(NOUN + ' was busy, so the unfinished input is skipped when the session is opened.');
     if (inputs === null) warnings.push('Its inputs were too many to keep: opening it brings back the transcript only.');
     return {
       data, summary: SS.consoleSummary(data), warnings,
-      dropped: level === 0 ? null : level === 1 ? 'the files csi wrote and the start of the transcript'
+      dropped: level === 0 ? null : level === 1 ? 'the files ' + NOUN + ' wrote and the start of the transcript'
         : 'the transcript and all files (uploaded files are needed again to load them)',
     };
   }
@@ -1393,24 +1451,26 @@
     promptUp = false;                   // (clearTerm keeps no prompt: the transcript replaces it all)
     clearTerm();
     for (const [cls, text] of SS.stripTrailingPrompt(s.transcript)) emit(cls, text, false);
-    if (s.transcriptCut && !s.transcript.length) note('; its transcript was not saved');
+    if (s.transcriptCut && !s.transcript.length) note('its transcript was not saved');
     render();
-    note('; opened “' + meta.name + '”, saved ' + fmtDate(meta.modified));
-    for (const w of checked.warnings) note('; ' + w);
-    if (s.homeNote) note('; ' + s.homeNote);
+    note('opened “' + meta.name + '”, saved ' + fmtDate(meta.modified));
+    for (const w of checked.warnings) note(w);
+    if (s.homeNote) note(s.homeNote);
     if (s.uploads.length) {
       for (const f of s.uploads) {
         uploads.set(f.name, f.data);
         for (const hook of uploadHooks) { try { hook(f.name, f.data); } catch (e) { /* the hook's problem */ } }
       }
-      note('; restored ' + plural(s.uploads.length, 'uploaded file') + ': ' + someNames(s.uploads.map(f => f.name)));
+      note('restored ' + plural(s.uploads.length, 'uploaded file') + ': ' + someNames(s.uploads.map(f => f.name)));
     }
+    // (each setting with another value, in a sentence: E.settings' other)
     if (E.settings.some(f => s.settings[f.id] !== settings[f.id]))
-      note('; it was saved with another .csirc or other csi arguments (see Settings); this interpreter uses the current ones');
+      note('it was saved with ' + (E.settings.every(f => f.other) ? E.settings.map(f => f.other).join(' or ') : 'other settings') +
+           ' (see Settings); this interpreter uses the current ones');
     // its packages are offered, not fetched
     const missing = pk ? pk.offer(s.packages, { from: '“' + meta.name + '”', open: true }) : s.packages;
     if (missing.length)
-      note('; it used ' + (missing.length === 1 ? 'a package' : 'packages') + ' not loaded here: ' +
+      note('it used ' + (missing.length === 1 ? 'a package' : 'packages') + ' not loaded here: ' +
            someNames(missing.map(m => (m.name || m) + '')) + ' (Settings → Packages… loads ' +
            (missing.length === 1 ? 'it' : 'them') + ')');
     line.value = s.entry;
@@ -1432,27 +1492,27 @@
         kill();
         setInputEnabled(false);
         setStatus('loading', 'waiting for packages');
-        note('; its inputs run again once the Packages dialog is closed: load ' +
+        note('its inputs run again once the Packages dialog is closed: load ' +
              (missing.length === 1 ? 'the package' : 'the packages') + ' there first');
         const g = gen;
         pk.closed().then(() => { if (g === gen) run(); });
       }
     } else {
       spawn({ quiet: true, files: s.home });
-      if (!(opts && opts.replay)) note('; transcript only: this is a fresh interpreter, its definitions were not restored');
-      else if (s.inputs === null) note('; its inputs were not kept, so its definitions were not restored');
-      else if (s.inputs.length) note('; none of its inputs had finished when it was saved, so nothing was run again');
-      if (s.home.length) note('; restored ' + plural(s.home.length, 'file') + ' in the home directory');
+      if (!(opts && opts.replay)) note('transcript only: this is a fresh interpreter, its definitions were not restored');
+      else if (s.inputs === null) note('its inputs were not kept, so its definitions were not restored');
+      else if (s.inputs.length) note('none of its inputs had finished when it was saved, so nothing was run again');
+      if (s.home.length) note('restored ' + plural(s.home.length, 'file') + ' in the home directory');
     }
     origin = meta.id ? { id: meta.id, rev: meta.rev, name: meta.name } : null;
     cleanGen = consoleGen;
   }
 
-  // At every WAITING the next input goes: csi waits only once its input
-  // is used up, and the worker posts a slice's output before its state,
-  // so stdin answers, type-ahead and the rest of an incomplete form go in
-  // their order, prompt or not.  No timeout: (sleep 10) is fine, and
-  // Stop ends the replay.
+  // At every WAITING the next input goes: the interpreter waits only once
+  // its input is used up, and the worker posts a slice's output before
+  // its state, so stdin answers, type-ahead and the rest of an
+  // incomplete form go in their order, prompt or not.  No timeout:
+  // (sleep 10) is fine, and Stop ends the replay.
   function replayStep() {
     const r = replay;
     if (state === RUNNING || state === BUSY) return setStatus('running', 'replaying ' + r.i + '/' + r.n);
@@ -1476,13 +1536,14 @@
   function finishReplay() {
     const r = replay;
     replay = null;
-    note('; ran its ' + plural(r.n, 'input') + ' again' +
+    // (the errors before the first input: the init file's)
+    note('ran its ' + plural(r.n, 'input') + ' again' +
          (r.errs ? '; ' + r.errs + ' of them wrote errors (their output is hidden)' : '') +
          (r.skipped ? '; skipped ' + r.skipped + ' that had not finished or were stopped' : '') +
-         (r.startErr ? '; .csirc wrote errors' : ''));
-    const p = promptUp ? lastPrompt : (PROMPT_END.exec(tail) || [''])[0];
+         (r.startErr ? '; ' + (INIT_FILE || 'its start') + ' wrote errors' : ''));
+    const p = promptUp ? lastPrompt : promptOf(tail);
     if (p) emit('out', p, false);
-    else note('; csi is waiting for more input');
+    else note(NOUN + ' is waiting for more input');
     writeHome(r.home);
     setInputEnabled(true);
     updateStatus();
@@ -1497,7 +1558,7 @@
       try { await requestT({ type: 'writeFile', path: HOME + f.name, data: f.data }, 3000); ok++; }
       catch (e) { failed++; }
     }
-    note('; restored ' + plural(ok, 'file') + ' in the home directory' + (failed ? '; ' + failed + ' could not be written' : ''));
+    note('restored ' + plural(ok, 'file') + ' in the home directory' + (failed ? '; ' + failed + ' could not be written' : ''));
   }
 
   // uploads of an opened notebook: for the REPL and the kernel too
@@ -1510,18 +1571,19 @@
       try {
         if (worker && ready) await requestT({ type: 'writeFile', path: HOME + f.name, data: f.data }, 3000);
         else if (worker) worker.postMessage({ type: 'writeFile', id: ++reqId, path: HOME + f.name, data: f.data });
-      } catch (e) { note('; could not write ' + f.name + ': ' + e.message); }
+      } catch (e) { note('could not write ' + f.name + ': ' + e.message); }
     }
-    if (n) note('; restored ' + plural(n, 'uploaded file') + ' from “' + fromName + '”');
+    if (n) note('restored ' + plural(n, 'uploaded file') + ' from “' + fromName + '”');
   }
 
   // ---- packages of compiled extensions (packages.js has the dialog)
 
-  // (a problem there leaves the page without packages, not without csi)
+  // (a problem there leaves the page without packages, not without the
+  // interpreter)
   const pk = (() => {
-    if (!(window.ChickenPackages && window.ChickenPackageCheck && !LOCKOUT && RUNS)) return null;
+    if (!(extension('packages') && W.PackageCheck && !LOCKOUT && RUNS)) return null;
     try {
-      return window.ChickenPackages.create({
+      return extension('packages').create({
         abi: RUNS.abi, arch: ARCH, eh: EH, builds: BUILDS, store,
         unavailable: () => unavailable,
         replModule: () => replModule(),
@@ -1532,34 +1594,34 @@
     }
   })();
   if (pk) {
-    // into the running csi (one starting gets them with init); one of
-    // which this csi has another version waits for Restart
+    // into the running interpreter (one starting gets them with init);
+    // one of which this interpreter has another version waits for
+    // Restart.  What the package holds, packages.js says (contents).
     pk.on('load', (p, files, apply) => {
       const what = 'package ' + p.name + (p.version ? ' ' + p.version : '');
       if (!worker || !apply('console')) {
-        if (worker) note('; ' + what + ' loaded: Restart to use it instead of the one this csi has');
+        if (worker) note(what + ' loaded: Restart to use it instead of the one this ' + NOUN + ' has');
         return;
       }
-      const eggs = p.eggs.map(e => e.name);
-      const done = () => note('; ' + what + ' loaded' + (eggs.length ? ' (eggs: ' + someNames(eggs) + ')' : ''));
-      if (ready) request({ type: 'writeFiles', files }).then(done, e => note('; ' + what + ' could not be written: ' + e.message));
+      const done = () => note(what + ' loaded' + (pk.contents ? pk.contents(p) : ''));
+      if (ready) request({ type: 'writeFiles', files }).then(done, e => note(what + ' could not be written: ' + e.message));
       else { worker.postMessage({ type: 'writeFiles', id: ++reqId, files }); done(); }
     });
     pk.on('change', (kind, p) => {
-      if (kind === 'removed' && worker) note('; package ' + p.name + ' removed: Restart to unload it');
+      if (kind === 'removed' && worker) note('package ' + p.name + ' removed: Restart to unload it');
     });
-  } else $('set-packages').disabled = true;
+  } else if (setPackages) setPackages.disabled = true;
 
   // ---- the page API for notebook.js
 
-  window.ChickenPage = Object.freeze({
+  W.page = Object.freeze({
     Q, ARCH, EH, HOME, HTTP_HINT, BUILD, store, settings, touch,
     BUILDS,                             // [{arch, eh, dir}] the page has
     workerUrl,                          // the URL of a worker script, for the build chosen
-    get unavailable() { return unavailable; },              // one line
-    get unavailableDetail() { return unavailableDetail; },  // and what to do
+    unavailable: () => unavailable,               // why nothing can run, on one line, or null
+    unavailableDetail: () => unavailableDetail,   // and with what to do
     replModule,                         // Promise<WebAssembly.Module>, compiled once
-    straightenQuotes: E.languages[0] && E.languages[0].straightenQuotes,   // Scheme's
+    straightenQuotes: E.languages[0] && E.languages[0].straightenQuotes,   // the first language's
     countLines,
     engine: E,                          // engine-page.js's
     uploads,                            // name -> Uint8Array
@@ -1575,43 +1637,47 @@
     openPackages() { if (pk) pk.open(); },
     selectTab(id) { const t = $(id); if (t && t.getAttribute('aria-selected') !== 'true') t.click(); },
   });
+  // its old name, whose unavailable and unavailableDetail are the values
+  window.ChickenPage = Object.freeze(Object.defineProperties(Object.assign({}, W.page), {
+    unavailable: { get: () => unavailable, enumerable: true },
+    unavailableDetail: { get: () => unavailableDetail, enumerable: true },
+  }));
 
-  window.ChickenPage.provideSaves('console', {
+  W.page.provideSaves('console', {
     kind: 'console', noun: 'console session', nounPlural: 'console sessions', current: 'the current console',
     // why it cannot be saved or opened, or null
-    available: () => (unavailable ? 'This browser cannot run csi: ' + unavailable
+    available: () => (unavailable ? 'This browser cannot run ' + NOUN + ': ' + unavailable
                       : SS ? null : 'The saved-sessions code (session-store.js) did not load'),
     defaultName: () => (origin ? origin.name : 'Console ' + fmtDate(new Date())),
     origin: () => origin && Object.assign({}, origin),
     linked(meta) { origin = meta ? { id: meta.id, rev: meta.rev, name: meta.name } : null; cleanGen = consoleGen; },
     renamed(id, name) { if (origin && origin.id === id) origin.name = name; },
     isDirty, isBusy,
-    busyText: () => (replay ? 'csi is re-running a saved session; it will be stopped.' : 'csi is running; it will be stopped.'),
+    busyText: () => (replay ? NOUN + ' is re-running a saved session; it will be stopped.' : NOUN + ' is running; it will be stopped.'),
     capture,
     check: d => SS.checkConsole(d),
     apply: applySession,
     saved(meta, dropped, quiet, warnings) {
-      note('; saved “' + meta.name + '” in this browser' + (dropped ? ' without ' + dropped + ' (browser storage is nearly full)' : ''));
-      if (quiet && warnings) for (const w of warnings) note('; ' + w);   // (the dialog shows them otherwise)
+      note('saved “' + meta.name + '” in this browser' + (dropped ? ' without ' + dropped + ' (browser storage is nearly full)' : ''));
+      if (quiet && warnings) for (const w of warnings) note(w);   // (the dialog shows them otherwise)
     },
-    fail(text) { note('; ' + text); },
+    fail(text) { note(text); },
     focus() { if (!touch && !line.disabled) line.focus(); },
   });
 
   // ---- start
 
-  unavailable = LOCKOUT;
-  if (unavailable) {
+  if (LOCKOUT) {
+    unavailableDetail = LOCKOUT.join('\n');
+    unavailable = LOCKOUT[0];
     term.textContent = '';
-    fatal(unavailable);
+    fatal(LOCKOUT);
     // nothing can start: Restart only would show the message again
     $('notice-restart').hidden = true;
     $('restart').disabled = true;
-    $('compile').disabled = true;
+    if ($('compile')) $('compile').disabled = true;
     $('upload-btn').disabled = true;
     if ($('saves-btn')) $('saves-btn').disabled = true;
-    unavailableDetail = unavailable.replace(/^; /gm, '');
-    unavailable = unavailableDetail.split('\n')[0];
   } else {
     spawn();
   }

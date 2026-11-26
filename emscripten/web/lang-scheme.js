@@ -26,10 +26,11 @@
 
 /* UMD: a CommonJS module in node, the global ChickenLangScheme in the
  * page.  It is the half of the notebook's library that knows Scheme, as
- * CHICKEN's reader reads it: notebook-lib.js (ChickenNotebookLib) is
+ * CHICKEN's reader reads it: notebook-lib.js (WasmWeb.NotebookLib) is
  * the half that knows no language, and lang-js.js the other language
- * of the cells.  It uses percent-format.js (loaded before it) for its
- * file format.  No DOM.
+ * of the cells.  It uses percent-format.js (WasmWeb.PercentFormat) for
+ * its file format, with notebook-lib.js's ids for the cells of a file
+ * read (both loaded before it).  No DOM.
  *
  *   id 'scheme'                           the lang of its cells
  *   label 'Scheme', short 'Scheme'        its name, and that of a cell's badge
@@ -46,9 +47,19 @@
  *   scan(text, f) -> {depth, stray, mismatch, inStr, block}
  *   splitForms(text) -> [string]          one per blank-line separated
  *                                           group of top-level forms
- *   fileFormat                            .scm: {ext, toText(nb) -> string,
+ *   fileFormat                            .scm: {ext, accept, toText(nb) -> string,
  *                                           fromText(text) -> {title, cells, warnings}}
  *   splitPercent(text), toPercent(nb)     its fromText and toText
+ *   valueStyle {noValuesText}             what a cell that returned no values
+ *                                           shows: '; no values'
+ *   frameHidden(f) -> bool, hideFramesText
+ *                                         the frames of a call history shown
+ *                                           only on asking (the expander's,
+ *                                           where '<syntax>'), and the text of
+ *                                           the button that hides them again
+ *                                           ('Hide extra frames' without it)
+ *   uploadHint(name) -> string            how a file uploaded is loaded:
+ *                                           (load "name")
  *
  * A language of the notebook is an object of this shape, from id to
  * straightenQuotes, which is null in a language whose quotes are its
@@ -56,7 +67,13 @@
  * the cell's lang, and gives renderMarkdown its fence, syn and
  * highlight.  highlight's pieces are [kind, text] whose texts add up to
  * the text, kind '' or a class of the page's (.syn-KIND); balance's depth
- * is that of the brackets still open, which the editor indents by.
+ * is that of the brackets still open, which the editor indents by.  The
+ * fields after it are the notebook's, and a language may leave them out:
+ * fileFormat, uploadHint and the export of the source are the first
+ * language's (the default), a cell of a language without valueStyle
+ * shows the first language's, and the first language with frameHidden
+ * hides the frames of every cell's errors (one may cross from one
+ * language into the other).
  *
  * The .scm file is in the percent format (percent-format.js): a
  * JavaScript cell is a ";; %% [javascript]" block of ";; " lines, as
@@ -64,9 +81,13 @@
  * as a cell per group of forms (splitForms). */
 
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./percent-format.js'));
-  else root.ChickenLangScheme = factory(root.ChickenPercentFormat);
-})(typeof self !== 'undefined' ? self : this, function (PercentFormat) {
+  if (typeof module === 'object' && module.exports)
+    module.exports = factory(require('./percent-format.js'), require('./notebook-lib.js'));
+  else {
+    const W = root.WasmWeb || {};
+    root.ChickenLangScheme = factory(W.PercentFormat, W.NotebookLib);
+  }
+})(typeof self !== 'undefined' ? self : this, function (PercentFormat, Lib) {
   'use strict';
 
   // ---- Scheme text scanning
@@ -306,10 +327,19 @@
 
   const fileFormat = PercentFormat && PercentFormat.create({
     ext: '.scm', lineComment: ';;', productName: 'CHICKEN', mode: 'scheme', splitChunks: splitForms,
-    commented: { js: 'javascript' },
+    commented: { js: 'javascript' }, newId: Lib && Lib.newId,
   });
+
+  // ---- the notebook's texts
+
+  // (values) shows this; the call history of an error hides the frames
+  // of the expander, which are many and say little, until asked
+  const valueStyle = Object.freeze({ noValuesText: '; no values' });
+  const frameHidden = f => f.where === '<syntax>';
+  const uploadHint = name => 'Load it with (load "' + name + '").';
 
   return { id: 'scheme', label: 'Scheme', short: 'Scheme', fence: /^(?:scheme|scm|chicken|lisp)?$/i, syn: '',
            highlight, balance, balanceText, straightenQuotes, scan, splitForms, fileFormat,
-           splitPercent: fileFormat && fileFormat.fromText, toPercent: fileFormat && fileFormat.toText };
+           splitPercent: fileFormat && fileFormat.fromText, toPercent: fileFormat && fileFormat.toText,
+           valueStyle, frameHidden, hideFramesText: 'Hide syntax frames', uploadHint };
 });

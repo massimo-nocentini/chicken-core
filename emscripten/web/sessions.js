@@ -28,9 +28,14 @@
  * console session (repl.js) and of notebooks (notebook.js), kept in
  * IndexedDB by session-store.js.  Save, Update (a save under the name of
  * the copy the console or notebook came from), Open, Rename, Delete
- * (with Undo), Download and Import.  No dependencies.
+ * (with Undo), Download and Import.  No dependencies; the names and
+ * formats of the saved states are the engine's (WasmWeb.plugin.sessions,
+ * engine-page.js), and so is the notebook's .json (its notebook).  Its
+ * sessions' downloadSuffix ends the name of a console session's file
+ * ('.session.json' without it); a page whose engine has no sessions has
+ * no saves.
  *
- * - Each tab gives a provider through ChickenPage.provideSaves: what it
+ * - Each tab gives a provider through WasmWeb.page.provideSaves: what it
  *   captures at three levels (everything; less; the least), how it
  *   checks and opens a saved payload, whether it has unsaved changes or
  *   is running, and the copy it is linked to (origin).
@@ -43,16 +48,22 @@
  *   database) only the dialog changes: it says why, and Download and
  *   Import still work through files.
  * - IndexedDB is opened at the first use of the dialog, not at startup.
- * - window.ChickenSaves.open({kind, mode}): mode 'save' or 'open' shows
- *   the dialog; 'quick' (Ctrl+S) updates the linked copy without it. */
+ * - WasmWeb.extensions.saves.open({kind, mode}) (the page's extension
+ *   saves, also the global ChickenSaves, its old name): mode 'save' or
+ *   'open' shows the dialog; 'quick' (Ctrl+S) updates the linked copy
+ *   without it. */
 
 (function () {
   'use strict';
 
-  const P = window.ChickenPage, SS = window.ChickenSessionStore;
+  const W = window.WasmWeb || {};
+  const P = W.page, E = W.plugin;
+  const SS = W.SessionStore && E && E.sessions ? W.SessionStore.create(E.sessions) : null;
   const $ = id => document.getElementById(id);
   const dlg = $('saves');
   if (!P || !SS || !dlg || typeof P.savesProvider !== 'function') return;
+  // the end of the name of a console session's file
+  const SESSION_SUFFIX = E.sessions.downloadSuffix || '.session.json';
 
   const nameEl = $('saves-name'), listEl = $('saves-list'), emptyEl = $('saves-empty');
   const closeBtn = dlg.querySelector('button[value="close"]');
@@ -434,7 +445,7 @@
     }
     const go = () => {
       if (dlg.open) dlg.close();
-      P.selectTab(k === 'console' ? P.engine.ids.consoleTab : 'tab-notebook');
+      P.selectTab(k === 'console' ? E.ids.consoleTab : 'tab-notebook');
       try { p.apply(meta, checked, { replay: $('saves-replay').checked }); }
       catch (e) {
         console.warn('saved states: opening failed:', e);
@@ -508,7 +519,7 @@
   }
 
   function slug(name) {
-    const L = window.ChickenNotebookLib;
+    const L = W.NotebookLib;
     const s = L && L.slug ? L.slug(name) : String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
     return String(s || '').slice(0, 60) || 'session';
   }
@@ -526,7 +537,7 @@
   // a checked payload as a file; says what it left out
   function downloadData(k, meta, data) {
     if (k === 'console') {
-      download(slug(meta.name) + '.chicken-session.json', SS.toFile('console', meta, data), 'application/json');
+      download(slug(meta.name) + SESSION_SUFFIX, SS.toFile('console', meta, data), 'application/json');
       msg('Downloaded ' + q(meta.name) + '.');
     } else {
       download(slug(meta.name) + '.json', SS.toFile('notebook', meta, data), 'application/json');
@@ -560,13 +571,13 @@
   // file limit: a downloaded copy (outputs up to 1 MB per cell) comes back
   // whole.  Resolves with the payload to keep and what was cut.
   function limitImported(d) {
-    const L = window.ChickenNotebookLib, lim = L && L.LIMITS;
+    const L = W.NotebookLib, lim = L && L.LIMITS;
     if (!lim) return { data: d, warnings: [] };
     SS.checkNotebookSave(d);            // (its size; throws)
     let j;
     try { j = JSON.parse(d.notebook); } catch (e) { throw new Error('it is not valid JSON'); }
     if (j && Array.isArray(j.cells) && j.cells.length > lim.cells) throw new Error('it has more than ' + lim.cells + ' cells');
-    const res = L.fromJson(d.notebook, { limits: false });
+    const res = L.fromJson(d.notebook, E.notebook, { limits: false });
     if (res.cells.some(c => c.source.length > lim.source))
       throw new Error('a cell is larger than ' + SS.fmtSize(lim.source));
     let cut = 0;
@@ -576,7 +587,7 @@
       cut++;
     }
     if (!cut) return { data: d, warnings: [] };
-    const text = L.toJson({ title: res.title, created: res.created, modified: res.modified, cells: res.cells });
+    const text = L.toJson({ title: res.title, created: res.created, modified: res.modified, cells: res.cells }, E.notebook);
     return { data: Object.assign({}, d, { notebook: text }),
              warnings: [plural(cut, 'cell') + ' had more than ' + lim.outputs + ' outputs, so some were left out.'] };
   }
@@ -715,7 +726,8 @@
     // (a notebook without a copy: its autosave was all Ctrl+S asked)
   }
 
-  if (!P.unavailable) $('saves-btn').disabled = false;
+  if (!P.unavailable()) $('saves-btn').disabled = false;
   if (!prov('notebook')) $('saves-kind-nb').hidden = true;
-  window.ChickenSaves = Object.freeze({ open });
+  const X = W.extensions || (W.extensions = {});
+  X.saves = window.ChickenSaves = Object.freeze({ open });
 })();

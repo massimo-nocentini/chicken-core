@@ -1,4 +1,4 @@
-/* notebook.js - the Notebook tab of the CHICKEN Scheme page (index.html)
+/* notebook.js - the Notebook tab of the page (index.html)
  *
  * Copyright (c) 2026, The CHICKEN Team
  * All rights reserved.
@@ -24,16 +24,20 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* The Notebook tab: cells of Scheme, JavaScript and Markdown, run by a
- * second csi instance (the notebook kernel, nb-kernel.js), separate from
- * the REPL's.  No dependencies.
+/* The Notebook tab: cells of code and Markdown, run by a second
+ * instance of the engine (the notebook kernel, nb-kernel.js), separate
+ * from the REPL's.  No dependencies.
  *
- * - repl.js provides window.ChickenPage (settings, storage, the compiled
- *   .wasm, uploads) and through it engine-page.js (the engine: the
- *   kernel's csi arguments and .csirc, the names and texts that are
- *   CHICKEN's, the example notebook, and the languages of the cells,
- *   LANGS: lang-scheme.js and lang-js.js, their colors, brackets and
- *   names, Scheme's with the .scm format of percent-format.js);
+ * - repl.js provides WasmWeb.page (settings, storage, the compiled
+ *   .wasm, uploads, ARCH: the architecture of the build running, and
+ *   unavailable(): why nothing can run in this page, or null), and
+ *   engine-page.js WasmWeb.plugin (the engine: the kernel's arguments
+ *   and init, the names and texts that are the engine's, the example
+ *   notebook, the format of the .json with the endings of a run that
+ *   are no failure, and the languages of the cells, LANGS: their
+ *   colors, brackets and names, the first's file format (in the percent
+ *   format of percent-format.js) and the texts of the notebook a
+ *   language gives, as lang-*.js describe them);
  *   notebook-lib.js the markdown renderer, the markup sanitizer and the
  *   .json format; nb-kernel.js the kernel client; states.js the most of
  *   a display's data shown (DISPLAY_MAX).
@@ -49,19 +53,19 @@
  *   while it runs, it can be paused, stepped and resumed.
  * - Code cells are colored by their language's highlighter, in an
  *   overlay behind each editor, painted as cells come into view.
- * - A code cell's language is Scheme or JavaScript (lang 'js', the key l
- *   or its badge); a JavaScript cell runs in the kernel's worker
- *   (webjs.scm), and its editor colors, balances and indents
- *   JavaScript.  What a cell left to run there (a timer, a Scheme
- *   procedure it gave JavaScript) writes in it later, after its outputs
- *   (in the newest cell that ran when it is gone); while such a callback
- *   runs and no cell does, the status says "running callback" and Stop
- *   ends it.
+ * - A code cell's language is one of LANGS (its lang; the key l or its
+ *   badge switches it), whose colors, brackets and indents its editor
+ *   has; the kernel runs it in that language.  What a cell left to run
+ *   in the kernel (a timer, a procedure it gave another language) writes
+ *   in it later, after its outputs (in the newest cell that ran when it
+ *   is gone); while such a callback runs and no cell does, the status
+ *   says "running callback" and Stop ends it.
  * - Rich outputs (HTML, SVG, Markdown) are rebuilt from an allowlist by
  *   notebook-lib.js; no untrusted string ever reaches innerHTML.
  * - The notebook is saved to localStorage (debounced), outputs capped at
- *   64 KB per cell; it can be exported as .scm (percent format), .json
- *   (with outputs) or .html (a static page of what the notebook shows).
+ *   64 KB per cell; it can be exported as the first language's file
+ *   (FORMAT, in the percent format), .json (with outputs) or .html (a
+ *   static page of what the notebook shows).
  *   Named copies are kept in IndexedDB by sessions.js; this autosave
  *   stays the current notebook (ORIGIN_KEY remembers which copy it came
  *   from). */
@@ -72,14 +76,21 @@
   const $ = id => document.getElementById(id);
   const panel = $('panel-notebook');
   if (!panel) return;
-  const P = window.ChickenPage, L = window.ChickenNotebookLib, K = window.ChickenNotebookKernel;
-  const SS = window.ChickenSessionStore || null;
-  const States = window.ChickenWebStates || {};
+  const W = window.WasmWeb || {};
+  const P = W.page, L = W.NotebookLib, K = W.NotebookKernel;
+  const States = W.States || {};
   // the engine (engine-page.js)
-  const E = P && P.engine;
+  const E = W.plugin;
+  // its saved states (session-store.js; none when it has no sessions),
+  // and the format of its .json (toJson and fromJson)
+  const SS = W.SessionStore && E && E.sessions ? W.SessionStore.create(E.sessions) : null;
+  const NBF = E ? E.notebook : null;
+  // an extension of an optional script (WasmWeb.extensions), or null:
+  // sessions.js's saves load after this script
+  const extension = name => (W.extensions && W.extensions[name]) || null;
   // the languages of the code cells, by lang (the first is that of a
   // cell without one), which are those of the Markdown code blocks too;
-  // the .scm file is the first's
+  // the file of the source (Export, Import) is the first's
   const LANGS = E ? E.languages : [];
   const FORMAT = LANGS[0] && LANGS[0].fileFormat;
 
@@ -111,6 +122,25 @@
   // the autosave, in localStorage; and the named copy (sessions.js) it
   // came from: {id, rev, name, fp}
   const SAVE_KEY = E.storagePrefix + 'notebook', ORIGIN_KEY = SAVE_KEY + '.origin';
+  // why nothing can run in this page (repl.js), or null; and the same
+  // with what to do about it
+  const unavailable = () => P.unavailable(), unavailableDetail = () => P.unavailableDetail();
+  // the statuses of a done that are no failure but ok, with their notes
+  // (the engine's okEndings); okEnding(status) is that of one, or null
+  const OK_ENDINGS = (NBF && NBF.okEndings) || {};
+  const okEnding = status => (Object.prototype.hasOwnProperty.call(OK_ENDINGS, status) ? OK_ENDINGS[status] : null);
+  // the kernel messages of the engine's startup (the logKinds of its
+  // startupEvent): one that says error opens them
+  const STARTUP_KINDS = new Set(Object.values((E.kernel && E.kernel.startupEvent) || {}).map(ev => ev.logKind));
+  // the frames of a call history shown only on asking: the first
+  // language that hides some hides them in every cell's (an error may
+  // cross from one language into another), or none does; its
+  // hideFramesText is the button's that hides them again
+  const FRAMES = LANGS.find(l => typeof l.frameHidden === 'function') || null;
+  const HIDE_FRAMES = (FRAMES && FRAMES.hideFramesText) || 'Hide extra frames';
+  // the menu's act of the Export of the source file, by its extension
+  // (export-EXT for .EXT)
+  const EXPORT_SOURCE = 'export-' + FORMAT.ext.replace(/^\./, '');
 
   // ---- small DOM helpers
 
@@ -171,7 +201,7 @@
 
   // ---- the notebook model
 
-  // cell: {id, type: 'code'|'markdown', lang: 'scheme'|'js', source,
+  // cell: {id, type: 'code'|'markdown', lang: a language's id, source,
   //        count, outputs, status, stale, ranSource, ranLang, editing,
   //        collapsed, callbacks}; outputs are the saved
   //        kinds ({k:'stream'|'value'|'display'|'error'|'note', ...}),
@@ -208,18 +238,22 @@
 
   function ensureKernel() {
     if (kernel) return kernel;
-    if (P.unavailable || !K) return null;
+    if (unavailable() || !K) return null;
     kernel = K.create({
       createWorker: () => new Worker(P.workerUrl(E.workerScript)),   // the REPL's build
       // (waiting a while for the packages being loaded: a package loaded
       // later goes into the running kernel)
       getModule: () => Promise.all([P.replModule(), P.packages && P.packages.ready(P.PACKAGE_WAIT_MS)]).then(([m]) => m),
-      // the settings' csi arguments the kernel can use, and .csirc
+      // the settings the kernel can use: its arguments, its init
       init: () => E.kernel.initFields(P.settings),
       // the packages' files under /packages (once those loading are)
       files: () => [...(P.packages ? (P.packages.applied('notebook'), P.packages.files()) : []),
                     ...[...P.uploads].map(([n, d]) => ({ path: P.HOME + n, data: d }))],
       sliceMs: () => P.settings.sliceMs,
+      // the engine's requests, statuses and events, and the languages
+      // of the cells
+      languages: LANGS, encodeRequest: E.kernel.encodeRequest, benignStatuses: E.kernel.benignStatuses,
+      startupEvent: E.kernel.startupEvent, doneExtras: E.kernel.doneExtras,
       watchdogMs: 3000,
       stopOnError: true,
       schedule: later,
@@ -272,7 +306,7 @@
     if (state === 'starting') { pendingNoted = false; kernelRuns++; }
     if (state === 'idle' && kernel && kernel.info) {
       $('nb-info').textContent = E.brand.name + ' ' + kernel.info.version + ' · ' + P.ARCH;
-      nb.chicken = kernel.info.version;
+      nb.engineVersion = kernel.info.version;
     }
     lazyControls();
     updateToolbar();
@@ -419,10 +453,13 @@
       break;
     }
     case 'interrupted': addOutput(cell, { k: 'note', text: 'Callback interrupted.', callback: true }); break;
-    case 'reset': addOutput(cell, { k: 'note', text: 'A callback called reset.', callback: true }); break;
     case 'killed':
       addOutput(cell, { k: 'note', text: 'The kernel stopped while a callback of this cell ran.', bad: true, callback: true });
       break;
+    default: {                          // an ending that is ok (reset), with its note
+      const end = okEnding(ev.status);
+      if (end) addOutput(cell, { k: 'note', text: end.callbackNote, callback: true });
+    }
     }
     chrome(cell);
     scheduleSave();
@@ -479,12 +516,14 @@
       addOutput(cell, { k: 'note', text: 'Interrupted.' });
       said = 'Cell ' + n + ' interrupted';
       break;
-    case 'reset':
-      cell.status = 'ok';
-      addOutput(cell, { k: 'note', text: 'The cell called reset.' });
-      said = 'Cell ' + n + ' finished';
-      break;
-    default: {                          // killed, exited, crashed
+    default: {                          // an ending that is ok (reset); killed, exited, crashed
+      const end = okEnding(ev.status);
+      if (end) {
+        cell.status = 'ok';
+        addOutput(cell, { k: 'note', text: end.note });
+        said = 'Cell ' + n + ' finished';
+        break;
+      }
       cell.status = 'error';
       let msg;
       if (ev.status === 'exited') msg = 'Kernel exited (code ' + ev.code + '). Its state was lost; the next run starts a fresh kernel.';
@@ -543,7 +582,7 @@
       o._t = t;
       return pre;
     }
-    case 'value': return renderValue(o.text);
+    case 'value': return renderValue(cell, o.text);
     case 'note': return h('p', { class: 'nb-note' + (o.bad ? ' bad' : ''), text: o.text, hidden: o.text ? null : '' });
     case 'error': return renderError(cell, o.error);
     case 'display': return renderDisplay(cell, o);
@@ -634,8 +673,13 @@
     if (el) { el.textContent = text; el.hidden = !text; }
   }
 
-  function renderValue(text) {
-    if (text === null) return h('pre', { class: 'nb-value none', text: '; no values' });
+  // a value; text null: no values, which the cell's language says (one
+  // without valueStyle as the first language does), or nothing shows
+  function renderValue(cell, text) {
+    if (text === null) {
+      const none = (langOf(cell).valueStyle || LANGS[0].valueStyle || {}).noValuesText;
+      return h('pre', { class: 'nb-value none', text: none, hidden: none ? null : '' });
+    }
     let t = String(text), extra = null;
     if (t.length > VALUE_MAX) {
       extra = h('p', { class: 'nb-note', text: '… value clipped: ' + fmtNum(t.length - VALUE_MAX) + ' more characters' });
@@ -676,12 +720,13 @@
     if (chain.length) {
       const det = h('details', { class: 'nb-trace' }, h('summary', { text: 'Call history (' + chain.length + ')' }));
       const ol = h('ol');
-      const hidden = chain.filter(f => f.where === '<syntax>').length;
+      const hide = f => !!FRAMES && !!FRAMES.frameHidden(f);
+      const hidden = chain.filter(hide).length;
       const fill = all => {
         ol.textContent = '';
         chain.forEach((f, i) => {
           const last = i === chain.length - 1;
-          if (!all && !last && f.where === '<syntax>') return;
+          if (!all && !last && hide(f)) return;
           const at = String(f.where || ''), m = /^In\[(\d+)\]:(\d+)$/.exec(at);
           let where;
           if (m && Number(m[1]) === cell.count) {
@@ -702,7 +747,7 @@
         b.addEventListener('click', () => {
           all = !all;
           fill(all);
-          b.textContent = all ? 'Hide syntax frames' : 'Show all ' + chain.length + ' frames';
+          b.textContent = all ? HIDE_FRAMES : 'Show all ' + chain.length + ' frames';
         });
         det.appendChild(b);
       }
@@ -1453,9 +1498,19 @@
     return cell.source;
   }
   // why nothing runs, with what to do about it (repl.js says it in two lines)
-  const unavailableText = () => String(P.unavailableDetail || P.unavailable).replace(/\n/g, ' ');
+  const unavailableText = () => String(unavailableDetail() || unavailable()).replace(/\n/g, ' ');
+  // nothing can run in this page (unavailable()): the controls that
+  // would are disabled, and the notice says why
+  function lockOut() {
+    for (const id of ['nb-run-all', 'nb-restart']) $(id).disabled = true;
+    menu.querySelector('[data-act="restart-run"]').setAttribute('aria-disabled', 'true');
+    $('nb-stop').setAttribute('aria-disabled', 'true');
+    menu.querySelector('[data-act="upload"]').setAttribute('aria-disabled', 'true');
+    setStatus('error', 'unavailable');
+    showNotice('unavailable', unavailableText());
+  }
   function unavailableNow() {
-    if (P.unavailable) {
+    if (unavailable()) {
       setStatus('error', 'unavailable');
       showNotice('unavailable', unavailableText());
       return true;
@@ -1681,7 +1736,7 @@
       saveNow();
       if (!saveHeld) toast(saveFailed ? 'Could not save in this browser.' : 'Saved in this browser.');
       // and the named copy it came from (quietly; its toast replaces this one)
-      if (origin && window.ChickenSaves) window.ChickenSaves.open({ kind: 'notebook', mode: 'quick' });
+      if (origin && extension('saves')) extension('saves').open({ kind: 'notebook', mode: 'quick' });
     }
   });
 
@@ -1768,14 +1823,14 @@
       break;
     case 'import': $('nb-file').click(); break;
     case 'saves-save': case 'saves-open':
-      if (window.ChickenSaves) window.ChickenSaves.open({ kind: 'notebook', mode: act === 'saves-save' ? 'save' : 'open' });
+      if (extension('saves')) extension('saves').open({ kind: 'notebook', mode: act === 'saves-save' ? 'save' : 'open' });
       else showNotice('save', 'Saved notebooks are not available: sessions.js did not load. Reload the page.');
       break;
-    case 'export-scm': exportScm(); break;
+    case EXPORT_SOURCE: exportSource(); break;
     case 'export-json': exportJson(); break;
     case 'export-html': exportHtml(); break;
     case 'upload':                      // (from any entry point, not the menu only)
-      if (P.unavailable && unavailableNow()) return;
+      if (unavailable() && unavailableNow()) return;
       $('nb-upload').click();
       break;
     case 'packages': if (P.openPackages) P.openPackages(); break;
@@ -1878,7 +1933,7 @@
     while (logLines > LOG_LINES && pre.firstChild) { logLines -= P.countLines(pre.firstChild.nodeValue); pre.firstChild.remove(); }
     $('nb-log').hidden = false;
     $('nb-log-summary').textContent = 'Kernel messages (' + logLines + ')';
-    if (kind === 'csirc' && /error/i.test(t)) $('nb-log').open = true;
+    if (STARTUP_KINDS.has(kind) && /error/i.test(t)) $('nb-log').open = true;
   }
 
   // ---- shortcuts dialog
@@ -1902,7 +1957,7 @@
     let res;
     try {
       const text = await f.text();
-      res = /\.json$/i.test(f.name) || /^\s*\{/.test(text) ? L.fromJson(text) : FORMAT.fromText(text);
+      res = /\.json$/i.test(f.name) || /^\s*\{/.test(text) ? L.fromJson(text, NBF) : FORMAT.fromText(text);
       if (res.cells.length > L.LIMITS.cells) throw new Error('more than ' + L.LIMITS.cells + ' cells');
     } catch (err) {
       showNotice('import', 'Could not import ' + f.name + ': ' + ((err && err.message) || err));
@@ -1918,15 +1973,17 @@
     announce('Imported ' + f.name + ': ' + res.cells.length + ' cells');
   });
 
-  // the files uploaded are toasted, those that could not be read are
-  // in a notice
+  // the files uploaded are toasted (with how the first language loads
+  // one), those that could not be read are in a notice
   async function upload(files) {
-    if (!files.length || (P.unavailable && unavailableNow())) return;
+    if (!files.length || (unavailable() && unavailableNow())) return;
     const { names, failed } = await P.uploadFiles(files);
     if (failed.length)
       showNotice('upload', clip('Could not read ' + failed.map(f => f.name + ': ' + f.reason).join('; ') + '.', 400));
-    if (names.length)
-      toast('Uploaded ' + clip(names.join(', '), 60) + '. Load it with (load "' + names[0] + '").', null, null, 6000);
+    if (names.length) {
+      const hint = LANGS[0].uploadHint ? ' ' + LANGS[0].uploadHint(names[0]) : '';
+      toast('Uploaded ' + clip(names.join(', '), 60) + '.' + hint, null, null, 6000);
+    }
   }
   $('nb-upload').addEventListener('change', e => {
     const files = [...e.target.files];
@@ -1992,7 +2049,7 @@
     resizeAll();
     if (!visited) {
       visited = true;
-      if (!P.unavailable && K) startKernel();
+      if (!unavailable() && K) startKernel();
     }
   });
 
@@ -2027,7 +2084,7 @@
   }
   function snapshot(withOutputs, max) {
     return {
-      title: nb.title, created: nb.created, modified: nb.modified, chicken: nb.chicken || null, arch: P.ARCH || null,
+      title: nb.title, created: nb.created, modified: nb.modified, engineVersion: nb.engineVersion || null, arch: P.ARCH || null,
       packages: [...new Set([...(P.packages ? P.packages.urls() : []), ...nb.packages])],
       cells: nb.cells.map(c => {
         if (c.type !== 'code')          // (its lang: it was a JavaScript cell, and may be one again)
@@ -2062,7 +2119,8 @@
     else return false;
     return true;
   }
-  function exportScm() {
+  // Export of the source file: the first language's (FORMAT)
+  function exportSource() {
     const s = FORMAT.toText(snapshot(false));
     download(fileName(FORMAT.ext), s, 'text/plain');
     const big = utf8Bytes(s) > L.LIMITS.file;   // else: the cells Import finds in it
@@ -2078,7 +2136,7 @@
         const outs = L.limitOutputs(c.outputs, L.LIMITS.outputs);
         if (outs !== c.outputs) { c.outputs = outs; cut = true; }
       }
-      s = L.toJson(snap);
+      s = L.toJson(snap, NBF);
       if ((fits = utf8Bytes(s) <= L.LIMITS.file)) break;
     }
     download(fileName('.json'), s, 'application/json');
@@ -2185,7 +2243,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
       return out;
     };
     const out = style ? keep(style.textContent.replace(/\/\*[\s\S]*?\*\//g, '')) : [];
-    // printed light, whatever the scheme: no dark page on paper
+    // printed light, whatever the color scheme: no dark page on paper
     if (light.length) out.push('@media print {\n  :root:not([data-theme="light"]) { ' + light.join(' ') + ' }\n}');
     return out.join('\n') + EXPORT_CSS + '\n';
   }
@@ -2291,7 +2349,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
     doc.body.appendChild(h('div', { class: 'nbx' },
       h('header', { class: 'nbx-head' }, h('p', { class: 'nbx-title', text: title })),
       h('main', null, list),
-      h('footer', { class: 'nbx-foot' }, E.brand.exportFooter(nb.chicken) + ' on ',
+      h('footer', { class: 'nbx-foot' }, E.brand.exportFooter(nb.engineVersion) + ' on ',
         h('time', { datetime: now.toISOString(), text: now.toLocaleString(undefined, { dateStyle: 'long', timeStyle: 'short' }) }))));
     download(fileName('.html'), settle(doc, list), 'text/html');
   }
@@ -2343,13 +2401,13 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
     if (saveHeld) { if (noticeKind !== 'held') heldNotice(); return; }
     nb.modified = new Date().toISOString();
     if (!nb.created) nb.created = nb.modified;
-    let s = L.toJson(snapshot(true));
+    let s = L.toJson(snapshot(true), NBF);
     let ok = s.length <= SAVE_MAX && write(s);
-    if (!ok) ok = write(L.toJson(snapshot(false)));
+    if (!ok) ok = write(L.toJson(snapshot(false), NBF));
     if (!ok && !saveFailed) {
       showNotice('save', 'Autosave failed: browser storage is full or blocked. Export the notebook to keep your work.',
                  ['Export .json', () => menuAction('export-json')],
-                 ['Save in this browser…', () => window.ChickenSaves && window.ChickenSaves.open({ kind: 'notebook', mode: 'save' })]);
+                 ['Save in this browser…', () => extension('saves') && extension('saves').open({ kind: 'notebook', mode: 'save' })]);
     } else if (ok && saveFailed) hideNotice('save');
     saveFailed = !ok;
     // the origin key describes the autosave text: written with it, or
@@ -2437,7 +2495,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
   // the page's own save, which Import's size limits do not apply to
   function restore(text, first) {
     let res;
-    try { res = L.fromJson(text, { limits: false }); } catch (e) { return false; }
+    try { res = L.fromJson(text, NBF, { limits: false }); } catch (e) { return false; }
     if (!res.cells.length) return false;
     load({ title: res.title, created: res.created, cells: res.cells, packages: res.packages }, true);
     // it is what is saved: writing it again would tell the other tabs it changed
@@ -2447,7 +2505,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
     nb.modified = res.modified;
     // the version its outputs are from, until a kernel says its own (a
     // save made before one started keeps it then)
-    if (res.chicken && !nb.chicken) nb.chicken = res.chicken;
+    if (res.engineVersion && !nb.engineVersion) nb.engineVersion = res.engineVersion;
     if (!restoredNotice('Restored from your last visit. ', res.warnings) && !first) hideNotice('storage');
     offerPackages(res.packages, null);
     return true;
@@ -2503,7 +2561,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
 
   if (typeof P.provideSaves === 'function') P.provideSaves('notebook', {
     kind: 'notebook', noun: 'notebook', nounPlural: 'notebooks', current: 'the current notebook',
-    // (opening only loads cells: it works where csi cannot run)
+    // (opening only loads cells: it works where the engine cannot run)
     available: () => (SS ? null : 'The saved-sessions code (session-store.js) did not load'),
     defaultName: () => (origin ? origin.name : (nb.title || 'Untitled')),
     origin: () => origin && { id: origin.id, rev: origin.rev, name: origin.name },
@@ -2518,13 +2576,13 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
       if (!nb.created) nb.created = nb.modified;
       let text, dropped = null;
       if (level === 0) {
-        text = L.toJson(snapshot(true, NB_OUT_MAX));
-        if (text.length > SS.LIMITS.NOTEBOOK_MAX) { text = L.toJson(snapshot(true, SAVE_OUT_MAX)); dropped = 'outputs over 64 KB per cell'; }
+        text = L.toJson(snapshot(true, NB_OUT_MAX), NBF);
+        if (text.length > SS.LIMITS.NOTEBOOK_MAX) { text = L.toJson(snapshot(true, SAVE_OUT_MAX), NBF); dropped = 'outputs over 64 KB per cell'; }
       } else if (level === 1) {
-        text = L.toJson(snapshot(true, SAVE_OUT_MAX));
+        text = L.toJson(snapshot(true, SAVE_OUT_MAX), NBF);
         dropped = 'outputs over 64 KB per cell and the uploaded files';
       } else {
-        text = L.toJson(snapshot(false));
+        text = L.toJson(snapshot(false), NBF);
         dropped = 'the outputs and the uploaded files';
       }
       const uploads = level === 0 ? [...P.uploads].map(([name, data]) => ({ name, data })) : [];
@@ -2535,7 +2593,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
     },
     check(data) {
       const { data: d, warnings } = SS.checkNotebookSave(data);
-      const res = L.fromJson(d.notebook, { limits: false });    // validates and sanitizes; throws
+      const res = L.fromJson(d.notebook, NBF, { limits: false });    // validates and sanitizes; throws
       if (!res.cells.length) throw new Error('it has no cells');
       return { data: { res, uploads: d.uploads }, warnings: warnings.concat(res.warnings) };
     },
@@ -2579,14 +2637,8 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
     writeOrigin();                    // (a key left from another notebook)
   }
 
-  if (P.unavailable) {
-    for (const id of ['nb-run-all', 'nb-restart']) $(id).disabled = true;
-    menu.querySelector('[data-act="restart-run"]').setAttribute('aria-disabled', 'true');
-    $('nb-stop').setAttribute('aria-disabled', 'true');
-    menu.querySelector('[data-act="upload"]').setAttribute('aria-disabled', 'true');
-    setStatus('error', 'unavailable');
-    showNotice('unavailable', unavailableText());
-  } else if (!K) {
+  if (unavailable()) lockOut();
+  else if (!K) {
     fail('The notebook kernel (nb-kernel.js) did not load. Reload the page.');
   }
   if (!$('panel-notebook').hidden) document.dispatchEvent(new CustomEvent(E.id + ':tab', { detail: { id: 'tab-notebook' } }));

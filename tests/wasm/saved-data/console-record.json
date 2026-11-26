@@ -1,0 +1,144 @@
+{
+ "id": "soqzhef8wmwun6nhl",
+ "v": 1,
+ "data": {
+  "format": "chicken-repl-session",
+  "version": 1,
+  "minReader": 1,
+  "transcript": [
+   [
+    "out",
+    "Warnings are disabled\n   ____,     CHICKEN\n  /   ^ >    (c) 2008 The CHICKEN Team\n /| ____     (c) 2000-2007 Felix L. Winkelmann\n ||/    \\\\   emscripten-unix-clang-wasm64 [ 64bit dload ptables ]\n ||     ||\n  \\\\____/ . 1 . 0 (main) (rev 6c6e7a28)\nType ,? for help.\n; loading /home/web_user/.csirc ...\n#;1> "
+   ],
+   [
+    "in",
+    "(define saved-x 41)\n"
+   ],
+   [
+    "out",
+    "#;2> "
+   ],
+   [
+    "sys",
+    "\n; uploaded up.scm (19 bytes) — load it with ,l up.scm\n"
+   ],
+   [
+    "in",
+    ",l up.scm\n"
+   ],
+   [
+    "out",
+    "; loading up.scm ...\n#;2> "
+   ],
+   [
+    "in",
+    "(with-output-to-file \"made.txt\" (lambda () (display \"hi\")))\n"
+   ],
+   [
+    "out",
+    "#;3> "
+   ],
+   [
+    "in",
+    "(display \"to stderr\" (current-error-port))\n"
+   ],
+   [
+    "err",
+    "to stderr"
+   ],
+   [
+    "out",
+    "#;4> "
+   ],
+   [
+    "in",
+    "(car 1)\n"
+   ],
+   [
+    "err",
+    "\nError: (car) bad argument type: 1"
+   ],
+   [
+    "out",
+    "\n"
+   ],
+   [
+    "err",
+    "\n\tCall history:\n\n\t<stdin>:5\t  (car 1)\n\t<stdin>:5\t  (car 1)\t<--\n"
+   ],
+   [
+    "out",
+    "#;4> "
+   ],
+   [
+    "in",
+    "(+ saved-x from-up from-csirc)\n"
+   ],
+   [
+    "out",
+    "49\n#;5> "
+   ]
+  ],
+  "transcriptCut": false,
+  "inputs": [
+   {
+    "t": "(define saved-x 41)",
+    "k": "p",
+    "end": "done"
+   },
+   {
+    "t": ",l up.scm",
+    "k": "p",
+    "end": "done"
+   },
+   {
+    "t": "(with-output-to-file \"made.txt\" (lambda () (display \"hi\")))",
+    "k": "p",
+    "end": "done"
+   },
+   {
+    "t": "(display \"to stderr\" (current-error-port))",
+    "k": "p",
+    "end": "done"
+   },
+   {
+    "t": "(car 1)",
+    "k": "p",
+    "end": "done"
+   },
+   {
+    "t": "(+ saved-x from-up from-csirc)",
+    "k": "p",
+    "end": "done"
+   }
+  ],
+  "entry": "(+ 1",
+  "uploads": [
+   {
+    "name": "up.scm",
+    "data": {
+     "$b64": "KGRlZmluZSBmcm9tLXVwIDcpCg=="
+    }
+   }
+  ],
+  "home": [
+   {
+    "name": "made.txt",
+    "data": {
+     "$b64": "aGk="
+    }
+   }
+  ],
+  "homeNote": null,
+  "settings": {
+   "csirc": "(define from-csirc 1)\n",
+   "args": "-w -D fixture"
+  },
+  "saved": {
+   "build": "6c6e7a28-4280894496",
+   "arch": "wasm64",
+   "eh": "exnref"
+  },
+  "packages": []
+ }
+}

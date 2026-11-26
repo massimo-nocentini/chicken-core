@@ -24,17 +24,20 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* UMD: a CommonJS module in node, the global ChickenPercentFormat in
- * the page.  It uses notebook-lib.js (loaded before it) for the ids of
- * the cells; what it knows of a language is what create is given (the
- * .scm file of lang-scheme.js).  No DOM.
+/* UMD: a CommonJS module in node, WasmWeb.PercentFormat in the page,
+ * also as the global ChickenPercentFormat, its old name.  What it knows
+ * of a language, and the ids of the cells, is what create is given (by
+ * a language of the engine's, with notebook-lib.js's ids: below,
+ * CHICKEN's lang-scheme.js).  No dependencies, no DOM.
  *
- *   create(o) -> {ext, toText(nb) -> string,
+ *   create(o) -> {ext, accept, toText(nb) -> string,
  *                 fromText(text) -> {title (200 characters at most),
  *                                    cells, warnings}}
  *
- * o: ext ('.scm'); lineComment (';;'), which starts the line of a
- * comment; productName ('CHICKEN') and mode ('scheme'), of the header;
+ * o: ext ('.scm'), and accept, what a file input takes (by default
+ * ext); newId() -> string, the id of a new cell (notebook-lib.js's
+ * newId); lineComment (';;'), which starts the line of a comment;
+ * productName ('CHICKEN') and mode ('scheme'), of the header;
  * splitChunks(text) -> [string], the cells of a file without markers;
  * commented ({js: 'javascript'}), the code cells of other languages,
  * by lang: the name of their marker; note, a comment line written after
@@ -65,16 +68,19 @@
  * So are the lines before the first marker that are not of the header. */
 
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./notebook-lib.js'));
-  else root.ChickenPercentFormat = factory(root.ChickenNotebookLib);
-})(typeof self !== 'undefined' ? self : this, function (Lib) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else {
+    const W = root.WasmWeb || (root.WasmWeb = {});
+    W.PercentFormat = root.ChickenPercentFormat = factory();
+  }
+})(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
   const quote = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   function trimBlankLines(s) { return s.replace(/^(?:[ \t]*\n)+/, '').replace(/(?:\n[ \t]*)+$/, '').replace(/[ \t]+$/, ''); }
 
   function create(o) {
-    const cm = o.lineComment, q = quote(cm);
+    const cm = o.lineComment, q = quote(cm), newId = o.newId;
     const MARK = new RegExp('^' + q + '\\s?%%(.*)$');
     // a line of a cell that would read as a marker, or as such a line
     // escaped, is written with one more backslash after the comment
@@ -106,7 +112,7 @@
           const rest = trimBlankLines(head.filter(l => !isHeadLine(l)).join('\n'));
           if (rest.trim()) chunks[0] = rest; else chunks.shift();
         }
-        return { title, cells: chunks.map(c => ({ id: Lib.newId(), type: 'code', source: c })), warnings: [] };
+        return { title, cells: chunks.map(c => ({ id: newId(), type: 'code', source: c })), warnings: [] };
       }
       const cells = [];
       let cur = null;
@@ -124,9 +130,9 @@
         if (m) {
           close();
           const md = /\[\s*markdown\s*\]/i.test(m[1]), lang = !md && (markers.find(([, re]) => re.test(m[1])) || [])[0];
-          cur = md ? { id: Lib.newId(), type: 'markdown', lines: [] }
-            : lang ? { id: Lib.newId(), type: 'code', lang, lines: [] }
-            : { id: Lib.newId(), type: 'code', lines: [] };
+          cur = md ? { id: newId(), type: 'markdown', lines: [] }
+            : lang ? { id: newId(), type: 'code', lang, lines: [] }
+            : { id: newId(), type: 'code', lines: [] };
           continue;
         }
         if (cur) cur.lines.push(unescapeMark(l)); else pre.push(l);
@@ -134,7 +140,7 @@
       close();
       title = titleOf(pre) || '';
       const rest = trimBlankLines(pre.filter(l => !isHeadLine(l)).join('\n'));
-      if (rest.trim()) cells.unshift({ id: Lib.newId(), type: 'code', source: rest });
+      if (rest.trim()) cells.unshift({ id: newId(), type: 'code', source: rest });
       return { title, cells, warnings: [] };
     }
 
@@ -157,7 +163,7 @@
       return out.join('\n');
     }
 
-    return { ext: o.ext, toText, fromText };
+    return { ext: o.ext, accept: o.accept || o.ext, toText, fromText };
   }
 
   return { create };

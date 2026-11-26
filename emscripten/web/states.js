@@ -25,13 +25,14 @@
  */
 
 /* UMD: a CommonJS module in node (tests, and repl-driver.js and
- * nb-kernel.js there), the global ChickenWebStates in a worker
- * (importScripts, before repl-driver.js) and in the page (before
- * repl.js, nb-kernel.js and notebook.js).  No dependencies, no state.
+ * nb-kernel.js there), WasmWeb.States in a worker (importScripts, before
+ * repl-driver.js) and in the page (before repl.js, nb-kernel.js and
+ * notebook.js), also as the global ChickenWebStates, its old name.  No
+ * dependencies, no state.
  *
  * The one place, for JavaScript, of the numbers the page, the worker
- * and the WebAssembly csi agree on (PROTOCOL.md says how they are
- * used):
+ * and the engine's WebAssembly module agree on (PROTOCOL.md says how
+ * they are used):
  *
  *   RUNNING, WAITING, BUSY, EXITED, SLEEPING, IDLE, PAUSED, AWAITING
  *                    the states of webrepl_state() and webrepl_resume()
@@ -44,14 +45,17 @@
  *                    shows (4 MB): the kernel sends only the size of
  *                    larger data
  *
- * webrepl.h defines the states and commands for C, and webio.scm,
- * webnb.scm and webjs.scm those of them they use, and webnb.scm the
- * display cap, for Scheme: notebook-harness.js checks that they are
- * these. */
+ * webrepl.h defines the states and commands for C, and the engine's
+ * sources in its own language those of them they use, and the display
+ * cap (engine-page.js says which): the engine's tests check that they
+ * are these. */
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.ChickenWebStates = factory();
+  else {
+    const W = root.WasmWeb || (root.WasmWeb = {});
+    W.States = root.ChickenWebStates = factory();
+  }
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 

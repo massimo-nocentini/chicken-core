@@ -827,6 +827,8 @@ wasm-check: wasm-node wasm-web wasm-sdk
 	  sh $(SRCDIR)tests/runtests-wasm.sh
 	$(call WASM_WEB_HARNESSES)
 	$(NODE) $(SRCDIR)tests/wasm/sessions-harness.js $(CURDIR)/$(WEB_DIR)
+	$(NODE) $(SRCDIR)tests/wasm/roundtrip-harness.js $(CURDIR)/$(WEB_DIR)
+	$(NODE) $(SRCDIR)tests/wasm/neutral-check.js
 	$(foreach a,$(WASM_WEB_OTHER),$(call WASM_WEB_HARNESSES,--arch=$a))
 	$(if $(and $(JSC),$(WASM_JSC_MODULES)),$(WASM_JSC_LANE))
 	+$(MAKE) -f $(SRCDIR)GNUmakefile wasm-check-eggs

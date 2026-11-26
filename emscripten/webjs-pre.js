@@ -537,7 +537,10 @@ Module['webjs'] = (() => {
     return { msg, name, stack };
   }
 
-  const framesOf = stack => lexer !== null && stack !== undefined ? lexer.frames(stack) : [];
+  // CHICKEN's own scripts, whose frames are the bridge's too: this
+  // module and the compiler's worker (the lexer knows the page's)
+  const ownScripts = new SetC(['chicken-repl.js', 'compiler-worker.js']);
+  const framesOf = stack => lexer !== null && stack !== undefined ? lexer.frames(stack, ownScripts) : [];
 
   // An exception E the user's code threw, as the status of an op and
   // the descriptors of the inbox: a SchemeError of this instance as what

@@ -24,10 +24,11 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* UMD: a CommonJS module in node, the global ChickenLangJs in the
- * page.  It is js-lexer.js (loaded before it) as a language of the
- * notebook's cells, of the shape lang-scheme.js describes; without it,
- * JavaScript is plain text with no brackets.  No DOM.
+/* UMD: a CommonJS module in node, WasmWeb.LangJs in the page, also as
+ * the global ChickenLangJs, its old name.  It is js-lexer.js (loaded
+ * before it) as a language of the notebook's cells, of the shape of the
+ * engine's (WasmWeb.plugin.languages); without it, JavaScript is plain
+ * text with no brackets.  No DOM.
  *
  *   id 'js'                               the lang of its cells
  *   label 'JavaScript', short 'JS'        its name, and that of a cell's badge
@@ -42,7 +43,10 @@
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory(require('./js-lexer.js'));
-  else root.ChickenLangJs = factory(root.ChickenJsLexer);
+  else {
+    const W = root.WasmWeb || (root.WasmWeb = {});
+    W.LangJs = root.ChickenLangJs = factory(W.JsLexer);
+  }
 })(typeof self !== 'undefined' ? self : this, function (Lexer) {
   'use strict';
 

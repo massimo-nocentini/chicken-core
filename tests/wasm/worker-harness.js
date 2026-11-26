@@ -64,8 +64,11 @@ const pageHtml = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
 const { arch, sub } = moduleArch(pageHtml);
 const packageDir = (process.argv.find(a => /^--package=/.test(a)) || '').slice(10);
 const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(webDir, sub, 'chicken-repl.wasm')));
+// the page's scripts, by name, as WEB_DIR has them beside index.html: the
+// one place that knows where they are
+const webSrc = f => path.join(webDir, f);
 // the states of repl-worker.js's state messages (the page's copy)
-const { WAITING, BUSY, IDLE, AWAITING } = require(path.join(webDir, 'states.js'));
+const { WAITING, BUSY, IDLE, AWAITING } = require(webSrc('states.js'));
 console.log('# ' + arch + ' modules in ' + path.join(webDir, sub));
 
 const prelude = `
@@ -534,9 +537,10 @@ async function packageCases() {
     assert(JW.exit === null, 'the session goes on');
   });
 
-  await check('W-NJ1 the global scheme is read-only; the lexer and the states are out of reach', async () => {
+  await check('W-NJ1 the global scheme is read-only; the lexer and the states are out of reach, WasmWeb too', async () => {
     await jsEv('(js->list (js-eval "[typeof scheme, Object.getOwnPropertyDescriptor(self, \'scheme\').writable, ' +
-               'typeof ChickenJsLexer, typeof ChickenWebStates]"))', '("object" #f "undefined" "undefined")');
+               'typeof ChickenJsLexer, typeof ChickenWebStates, typeof WasmWeb]"))',
+               '("object" #f "undefined" "undefined" "undefined")');
   });
 
   await check('W-NJ2 the timers and promise reactions of the REPL are what they were', async () => {

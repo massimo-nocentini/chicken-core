@@ -76,16 +76,18 @@ const pageHtml = eggsOnly ? null : fs.readFileSync(path.join(webDir, 'index.html
 const { arch, sub } = eggsOnly ? { arch: undefined, sub: '' } : moduleArch(pageHtml);
 const packageDir = (process.argv.find(a => /^--package=/.test(a)) || '').slice(10);
 const createChickenRepl = require(path.join(webDir, sub, 'chicken-repl.js'));
-const srcWeb = path.join(__dirname, '..', '..', 'emscripten', 'web');
-const Driver = require(path.join(srcWeb, 'repl-driver.js'));
-const Kernel = require(path.join(srcWeb, 'nb-kernel.js'));
-const Lexer = require(path.join(srcWeb, 'js-lexer.js'));
-const NbLib = require(path.join(srcWeb, 'notebook-lib.js'));
-const Percent = require(path.join(srcWeb, 'percent-format.js'));
-const LangScheme = require(path.join(srcWeb, 'lang-scheme.js'));
-const LangJs = require(path.join(srcWeb, 'lang-js.js'));
-const States = require(path.join(srcWeb, 'states.js'));
-const Engine = require(path.join(srcWeb, 'engine-page.js'));
+// the page's scripts in the source tree, by name: the one place that
+// knows where they are
+const webSrc = f => path.join(__dirname, '..', '..', 'emscripten', 'web', f);
+const Driver = require(webSrc('repl-driver.js'));
+const Kernel = require(webSrc('nb-kernel.js'));
+const Lexer = require(webSrc('js-lexer.js'));
+const NbLib = require(webSrc('notebook-lib.js'));
+const Percent = require(webSrc('percent-format.js'));
+const LangScheme = require(webSrc('lang-scheme.js'));
+const LangJs = require(webSrc('lang-js.js'));
+const States = require(webSrc('states.js'));
+const Engine = require(webSrc('engine-page.js'));
 const { BUSY, WAITING, SLEEPING, IDLE, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } = States;
 const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(webDir, sub, 'chicken-repl.wasm')));
 if (!eggsOnly) console.log('# ' + arch + ' modules in ' + path.join(webDir, sub));
@@ -225,7 +227,7 @@ async function partL() {
     eq(LAZY.map(k => States[k]), [1, 2, 3], 'lazy commands');
     eq(States.DISPLAY_MAX, 4 * 1024 * 1024, 'display cap');
     assert(Object.isFrozen(States), 'frozen');
-    const src = f => fs.readFileSync(path.join(srcWeb, '..', f), 'utf8');
+    const src = f => fs.readFileSync(path.join(__dirname, '..', '..', 'emscripten', f), 'utf8');
     const h = {};
     for (const [, k, v] of src('webrepl.h').matchAll(/\bWEBREPL_(\w+) = (\d+)/g)) h[k] = Number(v);
     eq([...STATES, ...LAZY].map(k => h[k]), [...STATES, ...LAZY].map(k => States[k]), 'webrepl.h');
@@ -287,7 +289,8 @@ async function partL() {
          .map(([tail, state]) => C.detectPrompt({ type: 'state', state }, tail)),
        [{ up: true, text: '#;3> ' }, { up: true, text: '#;srfi-1:12> ' }, null, null, null], 'detectPrompt');
     eq('a#;1> b\n#;m:2> '.split(C.promptSplit), ['a', '#;1> ', 'b\n', '#;m:2> ', ''], 'promptSplit');
-    eq(C.promptEnd.source, require(path.join(srcWeb, 'session-store.js')).PROMPT_END.source, 'session-store.js has the same');
+    eq([Engine.sessions.promptEnd, require(webSrc('session-store.js')).create(Engine.sessions).PROMPT_END], [C.promptEnd, C.promptEnd],
+       'the saved sessions have the same');
     // curly quotes: straightened in Scheme outside strings and comments;
     // not in a ,js line of the console
     eq(LangScheme.straightenQuotes('(display “it’s”) ; don’t\n(f ‘x “a\\”b”)'),
@@ -314,6 +317,25 @@ async function partL() {
     const at = f => pageHtml.indexOf('<script src="' + f + '?');
     assert(['states.js', 'lang-scheme.js', 'lang-js.js'].every(f => at(f) >= 0 && at(f) < at('engine-page.js')) &&
            at('engine-page.js') < at('repl.js'), 'index.html loads engine-page.js after what it needs, before repl.js');
+  });
+
+  await check('L-EP2 engine-page.js: the console\'s words: notes, csi and .csirc, what to build, serve or load', async () => {
+    const C = Engine.console, B = Engine.brand;
+    eq([C.formatNote('x'), C.formatNote('a\nb'), Engine.sessions.formatNote('x')], ['; x', '; a\nb', '; x'], 'formatNote');
+    eq([B.engineNoun, B.initFileName], ['csi', '.csirc'], 'brand');
+    assert(Engine.sessions.skipFiles.includes(B.initFileName), 'the init file is never a file of a session');
+    eq(C.httpHint, 'This page must be served over HTTP, for example with "make wasm-serve".', 'httpHint');
+    eq(C.uploadHint('a b.scm'), 'load it with ,l a b.scm', 'uploadHint');
+    // build b lacks feature kind: the make command of one without it
+    const b = (arch, eh) => ({ arch, eh, dir: '', abi: null });
+    eq([['memory64', b('wasm64', 'exnref')], ['memory64', b('wasm64', 'legacy')], ['exnref', b('wasm64', 'exnref')],
+        ['exnref', b('wasm32', 'exnref')], ['legacy', b('wasm64', 'legacy')], ['legacy', b('wasm32', 'legacy')]]
+         .map(([k, x]) => C.buildHint(k, x)),
+       ['make wasm WASM_ARCH=wasm32', 'make wasm WASM_ARCH=wasm32', 'make wasm WASM_SJLJ=wasm-legacy',
+        'make wasm WASM_ARCH=wasm32 WASM_SJLJ=wasm-legacy', 'make wasm WASM_SJLJ=emscripten',
+        'make wasm WASM_ARCH=wasm32 WASM_SJLJ=emscripten'], 'buildHint');
+    // a session saved with other settings says so with each one's other
+    eq(Engine.settings.map(f => f.other).join(' or '), 'another .csirc or other csi arguments', 'the settings\' other');
   });
 
   await check('L-JS1 rewrite: top-level let, const and class become var; lines are kept', async () => {
@@ -374,36 +396,108 @@ async function partL() {
   });
 
   await check('L-JS6 frames of V8 and Firefox stacks', async () => {
+    // (the engine's own scripts are given: webjs-pre.js's)
+    const own = new Set(['chicken-repl.js', 'compiler-worker.js']);
     eq(Lexer.frames('Error: x\n    at g (In[3]:2:9)\n    at eval (In[3]:4:1)\n    at eval (<anonymous>)\n' +
-                    '    at Object.op (http://h/chicken-repl.js?v=1:9:9)'),
+                    '    at Object.op (http://h/chicken-repl.js?v=1:9:9)', own),
        [['In[3]:4', '(top level)'], ['In[3]:2', 'g']], 'V8');
-    eq(Lexer.frames('g@In[3]:2:9\n@In[3]:4:1\nop@http://h/chicken-repl.js:9:9'),
+    eq(Lexer.frames('g@In[3]:2:9\n@In[3]:4:1\nop@http://h/chicken-repl.js:9:9', own),
        [['In[3]:4', '(anonymous)'], ['In[3]:2', 'g']], 'Firefox');
+    // the page's worker, driver and lexer are always the bridge's; the
+    // engine's module only when it says so
+    eq(Lexer.frames('Error\n    at f (In[1]:1:1)\n    at w (http://h/repl-worker.js:1:1)\n    at d (blob:http://h/repl-driver.js:2:2)\n' +
+                    '    at l (http://h/js-lexer.js?v=3:3:3)\n    at op (http://h/chicken-repl.js:9:9)'),
+       [['chicken-repl.js:9', 'op'], ['In[1]:1', 'f']], 'without own');
     eq(Lexer.frames('Error\n    at lib (https://cdn.example/x/lib.js?v=2:7:1)'), [['lib.js:7', 'lib']], 'a script of a site');
     eq(Lexer.frames('Error\n    at f (/home/x/notebook-harness.js:1:2)\n    at node:internal/x:1:1'), [], 'local and node frames');
   });
 
   const nbOf = cells => ({ title: 't', cells: cells.map((c, k) => Object.assign({ id: 'c' + k, outputs: [] }, c)) });
 
+  // the format of CHICKEN's notebook, which every call of toJson and
+  // fromJson is given (as notebook.js and sessions.js do)
+  const NBF = Engine.notebook;
+
   await check('L-NB1 .json: a JavaScript cell keeps its lang (also made text); the version says so', async () => {
     const js = { type: 'code', lang: 'js', source: 'let a = 1' }, scm = { type: 'code', lang: 'scheme', source: '(+ 1 2)' };
     const md = { type: 'markdown', lang: 'js', source: '# t' };
-    const j = JSON.parse(NbLib.toJson(nbOf([js, scm, md, { type: 'markdown', lang: 'scheme', source: '# u' }])));
+    const j = JSON.parse(NbLib.toJson(nbOf([js, scm, md, { type: 'markdown', lang: 'scheme', source: '# u' }]), NBF));
     eq([j.version, j.cells.map(c => c.lang)], [2, ['js', undefined, 'js', undefined]], 'written');
-    eq(JSON.parse(NbLib.toJson(nbOf([scm]))).version, 1, 'version 1 without JavaScript');
-    eq(JSON.parse(NbLib.toJson(nbOf([scm, md]))).version, 1, 'version 1 when only a text cell was JavaScript');
-    const back = NbLib.fromJson(JSON.stringify(j));
+    eq(JSON.parse(NbLib.toJson(nbOf([scm]), NBF)).version, 1, 'version 1 without JavaScript');
+    eq(JSON.parse(NbLib.toJson(nbOf([scm, md]), NBF)).version, 1, 'version 1 when only a text cell was JavaScript');
+    const back = NbLib.fromJson(JSON.stringify(j), NBF);
     eq([back.cells.map(c => c.lang), back.warnings], [['js', undefined, 'js', undefined], []], 'read back, version 2 silently');
     // the error and the notes of a callback stay marked so (they leave the cell's status as it was)
     const outs = [{ k: 'error', error: { text: 'Error: late', kind: [], chain: [] }, callback: true },
                   { k: 'note', text: 'n', bad: true, callback: true }, { k: 'note', text: 'm', callback: 'yes' }];
-    const kept = NbLib.fromJson(NbLib.toJson(nbOf([Object.assign({}, js, { outputs: outs })]))).cells[0].outputs;
+    const kept = NbLib.fromJson(NbLib.toJson(nbOf([Object.assign({}, js, { outputs: outs })]), NBF), NBF).cells[0].outputs;
     eq(kept.map(o => [o.k, o.callback]), [['error', true], ['note', true], ['note', undefined]], 'callback outputs');
     const file = (version, cells) => JSON.stringify({ format: 'chicken-notebook', version, meta: {}, cells });
-    const py = NbLib.fromJson(file(2, [{ type: 'code', lang: 'python', source: 'x' }, { type: 'code', lang: 'ruby', source: 'y' }]));
+    const py = NbLib.fromJson(file(2, [{ type: 'code', lang: 'python', source: 'x' }, { type: 'code', lang: 'ruby', source: 'y' }]), NBF);
     eq([py.cells.map(c => c.lang), py.warnings],
        [[undefined, undefined], ['2 cells in a language this page does not know were imported as Scheme cells.']], 'unknown languages');
-    assert(/newer version \(format 3\)/.test(NbLib.fromJson(file(3, [js])).warnings.join()), 'version 3 warns');
+    assert(/newer version \(format 3\)/.test(NbLib.fromJson(file(3, [js]), NBF).warnings.join()), 'version 3 warns');
+  });
+
+  await check('L-NB6 .json: the format is the engine\'s (CHICKEN\'s names and messages; another engine\'s; none)', async () => {
+    eq([NBF.format, NBF.metaKey, NBF.maxVersion, NBF.product, NBF.languages], ['chicken-notebook', 'chicken', 2, 'CHICKEN', Engine.languages],
+       'CHICKEN\'s');
+    const msg = (text, f) => { try { NbLib.fromJson(text, f); return null; } catch (e) { return e.message; } };
+    eq(msg('{"format": "lua-notebook", "cells": []}', NBF), 'not a CHICKEN notebook (format "chicken-notebook" expected)', 'refused');
+    eq(NbLib.fromJson('{"format": "chicken-notebook", "cells": [{"type": "code", "lang": "lua", "source": "x"}]}', NBF).warnings,
+       ['1 cell in a language this page does not know was imported as a Scheme cell.'], 'one cell of another language');
+    // an engine of one language: JavaScript is not one of its own
+    const lua = { format: 'lua-notebook', metaKey: 'lua', maxVersion: 1, product: 'Lua', languages: [{ id: 'lua', label: 'Lua' }] };
+    const cells = [{ type: 'code', lang: 'js', source: 'f()' }, { type: 'code', lang: 'lua', source: 'g()' }];
+    const j = JSON.parse(NbLib.toJson(Object.assign(nbOf(cells), { engineVersion: '5.5' }), lua));
+    eq([j.format, j.version, j.meta.lua, 'chicken' in j.meta, j.cells.map(c => c.lang)], ['lua-notebook', 1, '5.5', false, [undefined, undefined]],
+       'written as Lua\'s');
+    const l = NbLib.fromJson(JSON.stringify({ format: 'lua-notebook', version: 2, meta: { lua: '5.5' }, cells }), lua);
+    eq([l.engineVersion, l.cells.map(c => c.lang), l.warnings.length], ['5.5', [undefined, undefined], 2], 'read as Lua\'s');
+    assert(/^This notebook was saved by a newer version \(format 2\)/.test(l.warnings[0]) &&
+           l.warnings[1] === '1 cell in a language this page does not know was imported as a Lua cell.', 'its warnings: ' + l.warnings);
+    eq(msg(JSON.stringify(j), NBF), 'not a CHICKEN notebook (format "chicken-notebook" expected)', 'not CHICKEN\'s');
+    // without a format (never CHICKEN's code: it always gives its own)
+    eq(msg(NbLib.toJson(nbOf([]), NBF)), 'not a notebook (format "wasm-notebook" expected)', 'a neutral one');
+    const n = JSON.parse(NbLib.toJson(Object.assign(nbOf(cells), { engineVersion: '1' })));
+    eq([n.format, n.version, n.meta.engine, n.cells.map(c => c.lang)], ['wasm-notebook', 1, '1', [undefined, undefined]], 'written neutral');
+    eq(NbLib.fromJson(JSON.stringify(n)).warnings, [], 'read neutral');
+  });
+
+  await check('L-NB7 .json: the error fields of every engine (column, traceback) are kept; CHICKEN\'s errors stay as they were', async () => {
+    const error = { text: 'Error: x', kind: ['exn'], location: 'f', form: 1, line: 2, chain: [{ where: 'In[1]:2', proc: 'f', form: '(f)' }] };
+    const read = errs => NbLib.fromJson(NbLib.toJson(nbOf([{ type: 'code', source: 'x',
+                                                              outputs: errs.map(e => ({ k: 'error', error: e })) }]), NBF), NBF)
+      .cells[0].outputs.map(o => o.error);
+    const [mine] = read([error]);
+    eq(mine, error, 'CHICKEN\'s, as it was');
+    eq(Object.keys(mine), ['text', 'kind', 'location', 'form', 'line', 'chain'], 'no new field');
+    const [other, bad] = read([Object.assign({}, error, { column: 5, traceback: 'stack traceback:\n\t[C]: in ?' }),
+                               Object.assign({}, error, { column: 0, traceback: ['a'] })]);
+    eq([other.column, other.traceback], [5, 'stack traceback:\n\t[C]: in ?'], 'column and traceback');
+    eq(['column' in bad, 'traceback' in bad], [false, false], 'invalid ones dropped');
+    eq(read([Object.assign({}, error, { traceback: 't'.repeat(70000) })])[0].traceback.length, 65536, 'a traceback of 64 KB at most');
+    // the other fields of the union: a callback's error, a lazy stream, stdin, no values
+    const outs = [{ k: 'error', error, callback: true }, { k: 'lazy', node: { items: [{ t: 'text', text: '1' }], end: 'end' } },
+                  { k: 'stream', name: 'stdin', text: 'bob\n' }, { k: 'value', text: null }];
+    const back = NbLib.fromJson(NbLib.toJson(nbOf([{ type: 'code', source: 'x', outputs: outs }]), NBF), NBF).cells[0].outputs;
+    eq(back.map(o => [o.k, o.callback || o.name || (o.node && o.node.end) || o.text]),
+       [['error', true], ['lazy', 'end'], ['stream', 'stdin'], ['value', null]], 'callback, lazy, stdin, text null');
+  });
+
+  // (what notebook.js shows of them: it knows none of these texts)
+  await check('L-NB8 the notebook\'s texts of the engine and its languages: no values, reset, syntax frames, an upload', async () => {
+    eq(LangScheme.valueStyle, { noValuesText: '; no values' }, 'no values');
+    eq([LangJs.valueStyle, LangJs.frameHidden, LangJs.hideFramesText, LangJs.uploadHint], [undefined, undefined, undefined, undefined],
+       'JavaScript has none of its own: a JavaScript cell shows the first language\'s');
+    eq([{ where: '<syntax>' }, { where: 'In[1]:1' }, {}, { where: '<syntax> ' }, { proc: '<syntax>' }].map(LangScheme.frameHidden),
+       [true, false, false, false, false], 'the frames hidden');
+    eq(LangScheme.hideFramesText, 'Hide syntax frames', 'their button');
+    eq(LangScheme.uploadHint('a "b".scm'), 'Load it with (load "a "b".scm").', 'an upload');
+    eq(Engine.notebook.okEndings, { reset: { note: 'The cell called reset.', callbackNote: 'A callback called reset.' } }, 'reset');
+    assert([Engine.notebook.okEndings, Engine.notebook.okEndings.reset, LangScheme.valueStyle].every(Object.isFrozen), 'frozen');
+    assert(Engine.languages[0] === LangScheme && LangScheme.fileFormat.ext === '.scm', 'the source exported: Scheme\'s, export-scm');
+    eq(Object.values(Engine.kernel.startupEvent).map(e => e.logKind), ['csirc'], 'the startup\'s kernel messages');
   });
 
   await check('L-NB2 .scm: a JavaScript cell is a ;; %% [javascript] block of commented lines', async () => {
@@ -446,6 +540,52 @@ async function partL() {
            'index.html loads ' + order.join(', ') + ' in this order');
   });
 
+  // the page's and the worker's scripts as they load them (no CommonJS:
+  // a realm of their own, whose global they register in, with what of
+  // a browser's they use as they load)
+  await check('L-WW1 the shared modules are WasmWeb\'s, also under their old names; percent-format.js needs no other', async () => {
+    const vm = require('vm');
+    const realm = files => {
+      const g = vm.createContext({ TextDecoder, TextEncoder });
+      for (const f of files) vm.runInContext(fs.readFileSync(webSrc(f), 'utf8'), g, { filename: f });
+      return g;
+    };
+    const OLD = { States: 'ChickenWebStates', SessionStore: 'ChickenSessionStore', PackageCheck: 'ChickenPackageCheck',
+                  JsLexer: 'ChickenJsLexer', NotebookLib: 'ChickenNotebookLib', PercentFormat: 'ChickenPercentFormat',
+                  LangJs: 'ChickenLangJs', NotebookKernel: 'ChickenNotebookKernel' };
+    // the page's scripts without a DOM, in its order
+    const umd = new Set(['states.js', 'session-store.js', 'package-check.js', 'js-lexer.js', 'notebook-lib.js',
+                         'percent-format.js', 'lang-scheme.js', 'lang-js.js', 'engine-page.js', 'nb-kernel.js']);
+    const files = [...pageHtml.matchAll(/<script src="([^"?]+)\?/g)].map(m => m[1]).filter(f => umd.has(f));
+    eq(files.length, umd.size, 'in index.html');
+    const g = realm(files), W = g.WasmWeb;
+    eq(Object.keys(W).sort(), [...Object.keys(OLD), 'plugin', 'register'].sort(), 'WasmWeb');
+    for (const [k, old] of Object.entries(OLD))
+      assert(W[k] && typeof W[k] === 'object' && W[k] === g[old], k + ' is ' + old);
+    assert(W.plugin === g.ChickenEnginePage && W.plugin.languages[0] === g.ChickenLangScheme &&
+           W.plugin.languages[1] === W.LangJs, 'the engine and its languages');
+    eq(W.NotebookKernel.LAZY_GO, W.States.LAZY_GO, 'nb-kernel.js has states.js\'s');
+    // the .scm file: notebook-lib.js's ids, given by lang-scheme.js
+    const ff = g.ChickenLangScheme.fileFormat, read = ff.fromText(';; %%\n(f)\n\n;; %% [javascript]\n;; g()');
+    eq([ff.ext, ff.accept, read.cells.map(c => [c.type, c.lang, c.source])],
+       ['.scm', '.scm', [['code', undefined, '(f)'], ['code', 'js', 'g()']]], 'the .scm file');
+    assert(read.cells.every(c => /^[A-Za-z][A-Za-z0-9_-]*$/.test(c.id)) && read.cells[0].id !== read.cells[1].id,
+           'new ids: ' + J(read.cells.map(c => c.id)));
+    // percent-format.js alone: what it knows is what create is given
+    const pf = realm(['percent-format.js']);
+    eq(Object.keys(pf.WasmWeb), ['PercentFormat'], 'percent-format.js alone');
+    let n = 0;
+    const X = pf.WasmWeb.PercentFormat.create({ ext: '.x', accept: '.x,.txt', lineComment: '#', productName: 'X', mode: 'x',
+                                               splitChunks: t => [t], newId: () => 'c' + ++n });
+    eq([X.ext, X.accept, X.fromText('# %%\na\n# %% [markdown]\n# b').cells],
+       ['.x', '.x,.txt', [{ id: 'c1', type: 'code', source: 'a' }, { id: 'c2', type: 'markdown', source: 'b' }]], 'create');
+    assert(!/\brequire\(/.test(fs.readFileSync(webSrc('percent-format.js'), 'utf8')), 'percent-format.js requires nothing');
+    // the worker's: the driver takes the lexer and the states when it loads
+    const w = realm(['js-lexer.js', 'states.js', 'repl-driver.js']);
+    eq(Object.keys(w.WasmWeb).sort(), ['JsLexer', 'States'], 'WasmWeb in the worker');
+    eq(['WAITING', 'IDLE', 'LAZY_PAUSE'].map(k => w.ChickenReplDriver[k]), [1, 5, 3], 'repl-driver.js has states.js\'s');
+  });
+
   // (lua's fixes, as its notebook-lib.js has them)
   await check('L-NB4 .scm: a header keeps the comments with it; a line break in the title does not end its line', async () => {
     const read = text => { const r = LangScheme.splitPercent(text); return [r.title, r.cells.map(c => [c.type, c.source])]; };
@@ -469,7 +609,7 @@ async function partL() {
          'a long title' + (marks ? ', with markers' : ''));
     // what percent-format.js knows of a language is what it is given: Lua's file
     const Lua = Percent.create({ ext: '.lua', lineComment: '--', productName: 'Lua', mode: 'lua', splitChunks: t => t.split(/\n\n+/),
-                                 note: 'Exported from the Lua notebook.' });
+                                 note: 'Exported from the Lua notebook.', newId: NbLib.newId });
     const lua = Lua.toText({ title: 'L\r1', cells: [{ type: 'code', source: 'f()' }, { type: 'markdown', source: '%% x' }] });
     eq(lua.split('\n'), ['-- -*- mode: lua -*-', '-- Lua notebook: L 1', '-- Exported from the Lua notebook.', '',
                          '-- %%', 'f()', '', '-- %% [markdown]', '-- \\%% x', ''], 'a Lua file');
@@ -481,12 +621,13 @@ async function partL() {
   });
 
   await check('L-NB5 .json: the version of CHICKEN the outputs are from reads back (a save restored keeps it)', async () => {
-    const read = meta => NbLib.fromJson(JSON.stringify({ format: 'chicken-notebook', version: 1, meta, cells: [] })).chicken;
-    eq(NbLib.fromJson(NbLib.toJson(Object.assign(nbOf([]), { chicken: '6.0.0' }))).chicken, '6.0.0', 'written and read');
+    const read = meta => NbLib.fromJson(JSON.stringify({ format: 'chicken-notebook', version: 1, meta, cells: [] }), NBF).engineVersion;
+    eq(JSON.parse(NbLib.toJson(Object.assign(nbOf([]), { engineVersion: '6.0.0' }), NBF)).meta.chicken, '6.0.0', 'written as meta.chicken');
+    eq(NbLib.fromJson(NbLib.toJson(Object.assign(nbOf([]), { engineVersion: '6.0.0' }), NBF), NBF).engineVersion, '6.0.0', 'written and read');
     eq([read({}), read({ chicken: null }), read({ chicken: '' }), read({ chicken: 6 }), read({ chicken: ['6'] })],
        [null, null, null, null, null], 'none, or not a string');
     eq(read({ chicken: 'v'.repeat(500) }).length, 100, 'at most 100 characters');
-    eq(NbLib.fromJson('{"format": "chicken-notebook", "cells": []}').chicken, null, 'without meta');
+    eq(NbLib.fromJson('{"format": "chicken-notebook", "cells": []}', NBF).engineVersion, null, 'without meta');
   });
 
   await check('L-MD1 renderMarkdown: heading ids id, id-2, id-3, ... found in time linear in the headings', async () => {
@@ -1769,6 +1910,12 @@ function createWorker() {
 
 // the kernel's init fields, as the page makes them of these settings
 const csiInit = (settings = {}) => () => Engine.kernel.initFields(Object.assign({ args: '', csirc: '' }, settings));
+// the engine's requests, statuses and events, and the languages of the
+// cells, as the page passes them; NEUTRAL leaves them all to the client
+const csiKernel = { languages: Engine.languages, encodeRequest: Engine.kernel.encodeRequest,
+                    benignStatuses: Engine.kernel.benignStatuses, startupEvent: Engine.kernel.startupEvent,
+                    doneExtras: Engine.kernel.doneExtras };
+const NEUTRAL = Object.fromEntries(Object.keys(csiKernel).map(k => [k, undefined]));
 
 function client(extra = {}) {
   const c = { cells: {}, states: [], cb: [], logs: [], all: [] };
@@ -1778,6 +1925,7 @@ function client(extra = {}) {
     init: csiInit(),
     files: () => [],
     sliceMs: () => 50,
+    ...csiKernel,
     schedule: f => setImmediate(f),
     onCell: (id, ev) => { (c.cells[id] = c.cells[id] || []).push(ev); c.all.push([id, ev]); if (c.hook) c.hook(id, ev); },
     onState: (st, info) => { c.states.push(st); c.cb.push([st, info.callback]); },
@@ -2222,8 +2370,8 @@ async function partC() {
 
   await check('CJ7 the worker\'s own state is out of reach', async () => {
     const d = await C.k.run('cj7', '(js->list (js-eval "[typeof drv, typeof handle, typeof queue, typeof writeFile, ' +
-                                   'typeof postMessage, typeof ChickenReplDriver, onmessage === null]"))');
-    eq(d.values, ['("undefined" "undefined" "undefined" "undefined" "undefined" "undefined" #t)'], 'typeof');
+                                   'typeof postMessage, typeof ChickenReplDriver, typeof WasmWeb, onmessage === null]"))');
+    eq(d.values, ['("undefined" "undefined" "undefined" "undefined" "undefined" "undefined" "undefined" #t)'], 'typeof');
     const e = await C.k.run('cj7b', '(js-eval "onmessage = null; function handle(m) {}; var queue = 1; 2")');
     assert(e.status === 'ok' ? J(e.values) === '["2"]' : e.status === 'error', 'ok 2 or an error: ' + J(e));
     C.k.writeFile('/home/web_user/cj7.scm', new TextEncoder().encode('(define cj7 7)'));
@@ -2764,6 +2912,124 @@ async function partCK() {
       eq(F.async('ua').map(e => e.op + ':' + (e.status || '')), ['start:', 'done:killed'], 'the callback');
       eq(F.k.state, 'unavailable', 'state');
     } finally { F.k.dispose(); }
+  });
+
+  // the text of the request of the cell run last
+  const lastRequest = F => F.worker().posted.filter(m => m.type === 'request').pop().text;
+  // the cell run last starts, and its done has these fields
+  const end = (F, rid, done) => F.worker().events({ ev: 'start', rid, name: 'x' }, Object.assign({ ev: 'done', rid }, done));
+
+  await check('C37 without the engine\'s hooks: JSON requests, the first language, ok and reset go on, no extra fields', async () => {
+    const F = fakeClient(NEUTRAL);
+    try {
+      await F.boot();
+      let p = F.k.run('j1', '(+ 1 2)\n', 'js');
+      const p1 = F.k.run('j1b', '1');   // (queued behind it)
+      eq(lastRequest(F), '{"op":"run","rid":1,"name":"In[1]","code":"(+ 1 2)\\n"}', 'JSON, and no lang without languages');
+      end(F, 1, { status: 'reset', values: [], module: 'm', extra: 1 });
+      const d = await p;
+      eq(Object.keys(d), ['type', 'status', 'count', 'ms', 'wallMs', 'values', 'error'], 'no fields of the engine\'s');
+      // reset goes on: the cell queued behind it runs; error cancels the
+      // rest
+      eq(F.types('j1b'), ['queued', 'start'], 'not cancelled by reset: it starts');
+      await waitFor('the request of the cell after reset', () => JSON.parse(lastRequest(F)).rid === 2);
+      end(F, 2, { status: 'ok', values: [] });
+      eq((await p1).status, 'ok', 'the cell after reset');
+      p = F.k.run('j2', 'a');
+      const q = F.k.run('j3', 'b');
+      end(F, JSON.parse(lastRequest(F)).rid, { status: 'error', error: { text: 'e' } });
+      eq([(await p).status, (await q).type, (await q).reason], ['error', 'cancelled', 'previous cell failed'], 'error stops');
+      eq(F.types('j1').concat(F.types('j1b'), F.types('j2')),
+         ['queued', 'start', 'done', 'queued', 'start', 'done', 'queued', 'start', 'done'], 'reset went on');
+    } finally { F.k.dispose(); }
+
+    // the languages, as ids or as the plugin's: a cell keeps a lang of
+    // theirs, else it has the first; benignStatuses of another engine
+    for (const languages of [['lua', 'md'], [{ id: 'lua' }, { id: 'md' }]]) {
+      const G = fakeClient(Object.assign({}, NEUTRAL, { languages, benignStatuses: ['ok', 'terminated'] }));
+      try {
+        await G.boot();
+        const langs = [];
+        for (const [i, lang] of ['md', 'js', undefined, 'lua'].entries()) {
+          const p = G.k.run('l' + i, 'x', lang);
+          const r = JSON.parse(lastRequest(G));
+          langs.push(r.lang);
+          end(G, r.rid, { status: i === 0 ? 'terminated' : 'ok', values: [] });
+          eq((await p).status, i === 0 ? 'terminated' : 'ok', 'status ' + i);
+        }
+        eq(langs, ['md', 'lua', 'lua', 'lua'], 'langs of ' + J(languages));
+        const p = G.k.run('r', 'x');
+        const q = G.k.run('r2', 'y');
+        end(G, JSON.parse(lastRequest(G)).rid, { status: 'reset', values: [] });
+        eq([(await p).status, (await q).reason], ['reset', 'previous cell failed'], 'reset is not benign here');
+      } finally { G.k.dispose(); }
+    }
+  });
+
+  await check('C38 CHICKEN\'s hooks: webnb.scm\'s text requests, Scheme or JavaScript, the module, ok and reset', async () => {
+    eq(Engine.kernel.benignStatuses, ['ok', 'reset'], 'benignStatuses');
+    assert(Object.isFrozen(Engine.kernel.benignStatuses) && Object.isFrozen(Engine.kernel.startupEvent) &&
+           Object.isFrozen(Engine.kernel.startupEvent.csirc), 'frozen');
+    const F = fakeClient({ stopOnError: true });
+    try {
+      await F.boot();
+      const texts = [];
+      for (const [i, lang] of [undefined, 'js', 'scheme', 'lua'].entries()) {
+        const p = F.k.run('s' + i, '(f)\n1', lang);
+        texts.push(lastRequest(F));
+        end(F, F.rid(), { status: i === 1 ? 'reset' : 'ok', values: [], module: i === 2 ? 'm' : 7 });
+        const d = await p;
+        eq(d.module, i === 2 ? 'm' : null, 'module ' + i);
+        eq(Object.keys(d), ['type', 'status', 'count', 'ms', 'wallMs', 'values', 'error', 'module'], 'fields ' + i);
+      }
+      eq(texts, ['run 1 In[1]\n(f)\n1', 'js 2 In[2]\n(f)\n1', 'run 3 In[3]\n(f)\n1', 'run 4 In[4]\n(f)\n1'], 'requests');
+      // reset lets the cell queued behind it run
+      const r1 = F.k.run('t1', '(reset)'), r2 = F.k.run('t2', '1');
+      end(F, 5, { status: 'reset', values: [] });
+      eq((await r1).status, 'reset', 'reset');
+      eq(F.types('t2'), ['queued', 'start'], 'not cancelled by reset: it starts');
+      await waitFor('the request of the cell after reset', () => F.rid() === 6);
+      end(F, 6, { status: 'ok', values: [] });
+      eq((await r2).status, 'ok', 'the cell after reset');
+      // (an extra never replaces the client's fields)
+      const G = fakeClient({ doneExtras: () => ({ type: 'x', count: 9, status: 'y', module: 'z' }) });
+      try {
+        await G.boot();
+        const p = G.k.run('o', '1');
+        end(G, G.rid(), { status: 'ok', values: [] });
+        const d = await p;
+        eq([d.type, d.count, d.status, d.module], ['done', 1, 'ok', 'z'], 'extras');
+      } finally { G.k.dispose(); }
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C39 the startup events: none without the engine\'s table; CHICKEN\'s csirc; another engine\'s, by its own names only', async () => {
+    const evs = [{ ev: 'csirc', status: 'ok' }, { ev: 'csirc', status: 'error', error: { text: 'Error: boom' } },
+                 { ev: 'csirc', status: 'error' }, { ev: 'csirc', status: 'error', error: {} },
+                 { ev: 'init', status: 'error', error: { text: 'bad init' } }, { ev: 'init', status: 'error' },
+                 { ev: 'init', status: 'ok' }, { ev: 'toString', status: 'ok' }, { ev: '__proto__', status: 'ok' },
+                 { ev: 'constructor', status: 'ok' }, { ev: 'hasOwnProperty', status: 'ok' }];
+    const lua = { init: { ok: 'LUA_INIT ran', errorText: 'LUA_INIT failed', logKind: 'init' } };
+    const logged = async extra => {
+      const F = fakeClient(extra);
+      try {
+        // (before hello, as the kernel sends them)
+        const p = F.k.start();
+        const f = await F.spawned(1);
+        f.send({ type: 'ready' });
+        f.events(...evs, { ev: 'hello', proto: 1, version: 'stand-in' });
+        await p;
+        eq(F.k.state, 'idle', 'idle');
+        return F.logs.map(([k, t]) => (k === 'protocol' ? k + ': ' + JSON.parse(t).ev : k + ': ' + t));
+      } finally { F.k.dispose(); }
+    };
+    const protocol = names => names.map(n => 'protocol: ' + n);
+    eq(await logged(NEUTRAL), protocol(evs.map(e => e.ev)), 'none');
+    eq(await logged({}), ['csirc: ~/.csirc loaded', 'csirc: Error: boom', 'csirc: Error in ~/.csirc', 'csirc: Error in ~/.csirc',
+                          ...protocol(evs.slice(4).map(e => e.ev))], 'CHICKEN\'s');
+    eq(await logged({ startupEvent: lua }),
+       [...protocol(['csirc', 'csirc', 'csirc', 'csirc']), 'init: bad init', 'init: LUA_INIT failed', 'init: LUA_INIT ran',
+        ...protocol(evs.slice(7).map(e => e.ev))], 'another engine\'s');
   });
 }
 

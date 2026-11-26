@@ -30,7 +30,7 @@
  * console (repl.js) and the notebook (notebook.js, and nb-kernel.js
  * through it) know of the engine: csi, its prompt, its arguments and
  * .csirc, the names and texts of the page that are CHICKEN's, and the
- * languages of the cells; repl.js passes it on as ChickenPage.engine.
+ * languages of the cells; repl.js passes it on as WasmWeb.page.engine.
  * No DOM, no state.
  *
  *   id 'chicken'                  the page's events are ID:tab and
@@ -43,7 +43,12 @@
  *                                   line), hints (under it: [key] is a
  *                                   key, `text` code), notebookTitle (of
  *                                   an exported notebook without one),
- *                                   exportFooter(version) (what made it)
+ *                                   exportFooter(version) (what made it),
+ *                                   engineNoun 'csi' (the interpreter in
+ *                                   the console's texts, as it is at the
+ *                                   start of a sentence too) and
+ *                                   initFileName '.csirc' (its init file
+ *                                   there)
  *   ids                           consoleTab, consolePanel: the ids of
  *                                   the console's tab and panel, which
  *                                   the build rule writes for
@@ -52,52 +57,130 @@
  *   workerScript, wasmName        the interpreter's worker and module
  *                                   (beside the page, or in the
  *                                   directory of the build chosen)
- *   settings [{id, input, def, version?, upgrade?}]
+ *   settings [{id, input, def, other, version?, upgrade?}]
  *                                 the engine's settings: the key in the
  *                                   page's settings and storage, the
  *                                   input of the Settings dialog, the
- *                                   default; a setting whose syntax
- *                                   changed has its version (1 at
- *                                   first), and upgrade(value, from)
- *                                   rewrites a value stored by version
- *                                   from
+ *                                   default, the setting with another
+ *                                   value in a sentence ('another
+ *                                   .csirc': a console session saved
+ *                                   with other settings says so); a
+ *                                   setting whose syntax changed has
+ *                                   its version (1 at first), and
+ *                                   upgrade(value, from) rewrites a
+ *                                   value stored by version from
  *   console                       promptEnd (csi's prompt ending the
  *                                   output), promptSplit (its prompts as
  *                                   the one group of a split, which are
  *                                   dimmed), detectPrompt(m, tail) ->
  *                                   {up, text} or null (whether the state
  *                                   message m says csi waits at the
- *                                   prompt the output tail ends with),
+ *                                   prompt the output tail ends with):
+ *                                   an engine without them has no
+ *                                   prompt in its output, for repl.js;
  *                                   argsFor(settings) -> [arg] (the
  *                                   Arguments setting split as a shell
  *                                   would, quotes but no escapes) and
  *                                   initMessage(base, settings) (csi's
  *                                   init message), straightenQuotes(text)
- *                                   (of an input, when the setting asks)
- *   kernel                        kernelArgv(words) -> [arg] (the
+ *                                   (of an input, when the setting asks),
+ *                                   formatNote(text) (a note of the page
+ *                                   in the console, and each line of a
+ *                                   message that stops it: "; text", a
+ *                                   comment of csi's), httpHint (what to
+ *                                   do on a page from file://: "make
+ *                                   wasm-serve"), buildHint(kind, build)
+ *                                   (the make command of a build this
+ *                                   browser may run, when build lacks
+ *                                   feature kind: memory64, exnref or
+ *                                   legacy) and uploadHint(name) (how to
+ *                                   load an uploaded file: ",l name")
+ *   kernel                        the notebook's kernel, a csi of its
+ *                                   own, "csi -n -e (##webnb#kernel)"
+ *                                   (webnb.scm), with what nb-kernel.js's
+ *                                   create takes of the engine:
+ *                                   kernelArgv(words) -> [arg] (the
  *                                   settings' csi options the kernel can
  *                                   use, and those making csi the
  *                                   kernel; words a list, or the setting
  *                                   split so), initFields(settings) (the
  *                                   fields of the kernel's init message
- *                                   that are csi's: nb-kernel.js's init)
+ *                                   that are csi's, {args, csirc}: the
+ *                                   arguments, and the text of ~/.csirc
+ *                                   or null; nb-kernel.js's init),
+ *                                   encodeRequest(req) (webnb.scm's text
+ *                                   request, "run RID NAME\nCODE", or "js
+ *                                   ..." for a JavaScript cell, which
+ *                                   runs in the kernel's worker:
+ *                                   webjs.scm), benignStatuses ['ok',
+ *                                   'reset'] (a cell that called reset
+ *                                   ends "reset"), startupEvent (the
+ *                                   event csirc, after loading .csirc,
+ *                                   before hello: logged as csirc; a
+ *                                   display of .csirc's has a null rid)
+ *                                   and doneExtras(fields) (module: the
+ *                                   module the cell ended in, or null).
+ *                                   The callbacks a cell leaves to run
+ *                                   are the Scheme procedures it gave
+ *                                   JavaScript, and the timers and
+ *                                   promise reactions of a JavaScript
+ *                                   cell; those of no cell are the
+ *                                   JavaScript functions registered
+ *                                   while no cell ran, event listeners
+ *                                   and the continuations of a native
+ *                                   await after their cell ended
  *   languages [LangScheme, LangJs]
  *                                 the languages of the code cells, by
  *                                   lang (the first is that of a cell
  *                                   without one), which are those of the
  *                                   Markdown code blocks too; the .scm
  *                                   file is the first's
- *   example() -> {title, cells}   the example notebook */
+ *   notebook                      the format of the notebook's .json,
+ *                                   which notebook-lib.js's toJson and
+ *                                   fromJson take: format
+ *                                   'chicken-notebook', metaKey 'chicken'
+ *                                   (meta.chicken, the version of CHICKEN
+ *                                   of the outputs), maxVersion 2,
+ *                                   product (in its messages) and the
+ *                                   languages; and okEndings (the
+ *                                   statuses of a done that are no
+ *                                   failure but ok, with their notes, a
+ *                                   cell's and a callback's: reset)
+ *   sessions                      the saved states (session-store.js's
+ *                                   create, sessions.js): dbName
+ *                                   'chicken-repl' (IndexedDB), channel
+ *                                   and pingKey (the notices between
+ *                                   tabs), consoleFormat
+ *                                   'chicken-repl-session',
+ *                                   notebookSaveFormat
+ *                                   'chicken-notebook-save',
+ *                                   notebookFormat, promptEnd (csi's
+ *                                   prompt, not kept at the end of a
+ *                                   transcript), formatNote(text) (a
+ *                                   note in a transcript: "; text"),
+ *                                   skipFiles ['.csirc'] (never a file
+ *                                   of a session), settings (the ids of
+ *                                   those a console session records),
+ *                                   downloadSuffix
+ *                                   '.chicken-session.json' (that of a
+ *                                   downloaded session's file name;
+ *                                   sessions.js's is '.session.json')
+ *   example() -> {title, cells}   the example notebook
+ *
+ * The numbers of states.js are also those of webio.scm, webnb.scm and
+ * webjs.scm (the states and lazy commands they use, and webnb.scm the
+ * display cap), for Scheme: notebook-harness.js checks that they are
+ * the same. */
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports)
     module.exports = factory(require('./states.js'), require('./lang-scheme.js'), require('./lang-js.js'));
   else {
-    const engine = factory(root.ChickenWebStates, root.ChickenLangScheme, root.ChickenLangJs);
+    const W = root.WasmWeb || (root.WasmWeb = {});
+    const engine = factory(W.States, root.ChickenLangScheme, W.LangJs);
     root.ChickenEnginePage = engine;
     // (the page has one engine: without a front end that keeps them,
     // WasmWeb.plugin is it)
-    const W = root.WasmWeb || (root.WasmWeb = {});
     if (typeof W.register !== 'function') W.register = p => { W.plugin = p; return p; };
     W.register(engine);
   }
@@ -207,6 +290,54 @@
   function initFields(s) {
     return { args: kernelArgv(s.args), csirc: csirc(s) };
   }
+
+  // a cell's request, as webnb.scm reads it: "run RID NAME\nCODE", or
+  // "js RID NAME\nCODE" for a JavaScript cell
+  const encodeRequest = req => (req.lang === 'js' ? 'js ' : 'run ') + req.rid + ' ' + req.name + '\n' + req.code;
+  // a cell that called reset ends "reset", and the queue goes on
+  const BENIGN = Object.freeze(['ok', 'reset']);
+  // the kernel's event after loading ~/.csirc, before hello
+  const STARTUP = Object.freeze({ csirc: Object.freeze({ ok: '~/.csirc loaded', errorText: 'Error in ~/.csirc',
+                                                         logKind: 'csirc' }) });
+  // the module the cell ended in (null: none)
+  const doneExtras = f => ({ module: typeof f.module === 'string' ? f.module : null });
+
+  // ---- what the page keeps
+
+  const NAME = 'CHICKEN';
+  const LANGUAGES = Object.freeze([LangScheme, LangJs]);
+  const SETTINGS = Object.freeze([Object.freeze({ id: 'csirc', input: 'set-csirc', def: '', other: 'another .csirc' }),
+                                  Object.freeze({ id: 'args', input: 'set-args', def: '', other: 'other csi arguments',
+                                                 version: 2, upgrade: upgradeArgs })]);
+  // a note of the page in the console: a comment of csi's
+  const note = text => '; ' + text;
+
+  // The make command of a build this browser may run, for build b that
+  // needs a feature it lacks (kind: memory64, exnref or legacy, see
+  // repl.js's PROBES): one without it
+  function buildHint(kind, b) {
+    if (kind === 'memory64') return 'make wasm WASM_ARCH=wasm32';
+    if (kind === 'exnref') return 'make wasm ' + (b.arch === 'wasm64' ? '' : 'WASM_ARCH=wasm32 ') + 'WASM_SJLJ=wasm-legacy';
+    return 'make wasm ' + (b.arch === 'wasm32' ? 'WASM_ARCH=wasm32 ' : '') + 'WASM_SJLJ=emscripten';
+  }
+
+  // the notebook's .json (notebook-lib.js's toJson and fromJson):
+  // meta.chicken is the version of CHICKEN the outputs are from, and
+  // version 2 has JavaScript cells.  A cell (or a callback) that called
+  // reset ends "reset": the notebook says so, and it is ok
+  const NOTEBOOK = Object.freeze({ format: 'chicken-notebook', metaKey: 'chicken', maxVersion: 2, product: NAME,
+                                   languages: LANGUAGES,
+                                   okEndings: Object.freeze({ reset: Object.freeze({ note: 'The cell called reset.',
+                                                                                     callbackNote: 'A callback called reset.' }) }) });
+
+  // the saved states (session-store.js, sessions.js): csi's prompt ends a
+  // transcript, and .csirc is a setting, never a file of a session
+  const SESSIONS = Object.freeze({
+    dbName: 'chicken-repl', channel: 'chicken-repl.saves', pingKey: 'chicken-repl.saves.ping',
+    consoleFormat: 'chicken-repl-session', notebookSaveFormat: 'chicken-notebook-save', notebookFormat: NOTEBOOK.format,
+    promptEnd: PROMPT_END, formatNote: note, skipFiles: Object.freeze(['.csirc']),
+    settings: Object.freeze(SETTINGS.map(f => f.id)), downloadSuffix: '.chicken-session.json',
+  });
 
   // ---- the example notebook (sleep takes whole seconds)
 
@@ -401,7 +532,7 @@
     storagePrefix: 'chicken-repl.',
     metaPrefix: 'chicken-',
     brand: Object.freeze({
-      name: 'CHICKEN',
+      name: NAME,
       placeholder: 'Type an expression',
       hints: '[Enter] evaluates, [Shift]+[Enter] adds a line, [Esc] or [Ctrl]+[C] stops (a lazy stream being ' +
         'printed too: [Enter] on an empty line pauses it, then gets its next element), [Ctrl]+[D] ends input, ' +
@@ -410,17 +541,22 @@
         '[Ctrl]+[S] saves the session in this browser (Saved).',
       notebookTitle: 'CHICKEN notebook',
       exportFooter: () => 'Exported from the CHICKEN Scheme notebook',
+      engineNoun: 'csi',
+      initFileName: '.csirc',
     }),
     ids: Object.freeze({ consoleTab: 'tab-repl', consolePanel: 'panel-repl' }),
     workerScript: 'repl-worker.js',
     wasmName: 'chicken-repl.wasm',
-    settings: Object.freeze([Object.freeze({ id: 'csirc', input: 'set-csirc', def: '' }),
-                             Object.freeze({ id: 'args', input: 'set-args', def: '',
-                                            version: 2, upgrade: upgradeArgs })]),
+    settings: SETTINGS,
     console: Object.freeze({ promptEnd: PROMPT_END, promptSplit: PROMPT_SPLIT, detectPrompt, argsFor, initMessage,
-                             straightenQuotes }),
-    kernel: Object.freeze({ kernelArgv, initFields }),
-    languages: Object.freeze([LangScheme, LangJs]),
+                             straightenQuotes, formatNote: note,
+                             httpHint: 'This page must be served over HTTP, for example with "make wasm-serve".',
+                             buildHint, uploadHint: name => 'load it with ,l ' + name }),
+    kernel: Object.freeze({ kernelArgv, initFields, encodeRequest, benignStatuses: BENIGN, startupEvent: STARTUP,
+                            doneExtras }),
+    languages: LANGUAGES,
+    notebook: NOTEBOOK,
+    sessions: SESSIONS,
     example,
   });
 });

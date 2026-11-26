@@ -24,10 +24,11 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* UMD: a CommonJS module in node, for emscripten/wasm-package.js (make
- * wasm-package, csc-wasm -shared), and the global ChickenPackageCheck in
- * the page, for packages.js.  So the page refuses exactly the side
- * modules that make wasm-package would.  No dependencies.
+/* UMD: a CommonJS module in node, for the engine's packaging tool
+ * (emscripten/wasm-package.js), and WasmWeb.PackageCheck in the page,
+ * for packages.js, also as the global ChickenPackageCheck, its old name.
+ * So the page refuses exactly the side modules that the packaging tool
+ * would.  No dependencies.
  *
  *   parseModule(bytes) -> {imports: [{module, name, kind, memory64?, type?}],
  *                          exports: [{name, kind}], dylink: bool}
@@ -36,12 +37,12 @@
  *     KIND is func, table, memory, global or tag; TYPE, a global's
  *     value type (0x7f i32, 0x7e i64)
  *   isModule(bytes) -> whether they start as a WebAssembly binary does
- *     (what CHICKEN's load takes for a compiled extension, whatever its
- *     name)
+ *     (what the engine's load takes for a compiled extension, whatever
+ *     its name)
  *   checkModules(modules, {exports, mainImports, arch}) -> [problem]
- *     whether csi of the architecture ARCH can load the side modules
- *     [{path, info: parseModule(...)}]: each import must be satisfied
- *     by what the main module exports (EXPORTS), the JS library
+ *     whether the engine of the architecture ARCH can load the side
+ *     modules [{path, info: parseModule(...)}]: each import must be
+ *     satisfied by what the main module exports (EXPORTS), the JS library
  *     functions it imports itself (MAIN-IMPORTS), the names the dynamic
  *     linker gives every side module (LINKER_NAMES) or, for a GOT
  *     entry, by another module of the package.  EXPORTS and MAIN-IMPORTS
@@ -59,7 +60,10 @@
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.ChickenPackageCheck = factory();
+  else {
+    const W = root.WasmWeb || (root.WasmWeb = {});
+    W.PackageCheck = root.ChickenPackageCheck = factory();
+  }
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 

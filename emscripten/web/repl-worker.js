@@ -97,9 +97,9 @@
  * That code finds Scheme in the global `scheme' (read-only: see
  * webjs-pre.js), and the notebook kernel's JavaScript cells are
  * evaluated here too, rewritten by js-lexer.js (imported first, for
- * repl-driver.js, as states.js is, and both then made
- * unreachable).  So that what a cell leaves to run later writes in
- * that cell, setTimeout, setInterval, queueMicrotask and the
+ * repl-driver.js, as states.js is, and both then made unreachable, with
+ * WasmWeb, which has them).  So that what a cell leaves to run later
+ * writes in that cell, setTimeout, setInterval, queueMicrotask and the
  * reactions of promises (then, and so catch and finally) keep the
  * cell the function was registered in (webjs-pre.js's attribute);
  * with no cell running (the REPL, the idle kernel) they are what
@@ -119,7 +119,7 @@
 
   // what the worker uses later, taken now: user JavaScript runs in this
   // global scope and may replace or delete any of it
-  const Driver = self.ChickenReplDriver, createRepl = createChickenRepl, Lexer = self.ChickenJsLexer;
+  const Driver = self.ChickenReplDriver, createRepl = createChickenRepl, Lexer = self.WasmWeb.JsLexer;
   const post = postMessage.bind(self);
   const setT = setTimeout, max = Math.max;
   const origWarn = console.warn.bind(console);
@@ -301,8 +301,8 @@
   };
   for (const n of ['postMessage', 'indexedDB', 'caches', 'Worker', 'SharedWorker', 'BroadcastChannel',
                    'webkitRequestFileSystem', 'webkitRequestFileSystemSync', 'webkitResolveLocalFileSystemURL',
-                   'webkitResolveLocalFileSystemSyncURL', 'close', 'ChickenReplDriver', 'ChickenJsLexer',
-                   'ChickenWebStates'])
+                   'webkitResolveLocalFileSystemSyncURL', 'close', 'ChickenReplDriver', 'WasmWeb',
+                   'ChickenJsLexer', 'ChickenWebStates'])
     unreach(self, n);
   // the accessor (onmessage stays null, as the own value)
   unreach(getPrototypeOf(self), 'onmessage');

@@ -26,12 +26,32 @@
 
 /* Named saved states of the page, kept in the browser: console sessions
  * (the REPL tab, repl.js) and notebooks (notebook.js), listed, saved and
- * opened by sessions.js.  UMD: a CommonJS module in node, the global
- * ChickenSessionStore in the page.  No DOM, no dependencies.
+ * opened by sessions.js.  UMD: a CommonJS module in node,
+ * WasmWeb.SessionStore in the page, also as the global
+ * ChickenSessionStore, its old name.  No DOM, no dependencies.
  *
- * Storage: IndexedDB, database "chicken-repl" (never localStorage, which
- * holds about 5 MB per origin and already has the notebook's autosave).
- * Two object stores, written together in one transaction, so a tab that
+ * The names and formats are the engine's: create(cfg) gives the store
+ * of an engine (cfg is engine-page.js's sessions), and nothing opens the
+ * storage or reads a saved state before it.  cfg:
+ *
+ *   dbName, channel, pingKey      the IndexedDB database, and the
+ *                                   BroadcastChannel (or localStorage
+ *                                   key) of the notices between tabs
+ *   consoleFormat,                the formats of the payloads below,
+ *   notebookSaveFormat,             and that of the notebook's .json
+ *   notebookFormat                  (notebook-lib.js), which Import
+ *                                   reads as a notebook
+ *   promptEnd                     the interpreter's prompt, which is not
+ *                                   kept at the end of a transcript
+ *                                   (none: the transcript is kept whole)
+ *   formatNote(text)              a note of the page in a transcript
+ *   skipFiles [name]              never a file of a session (an init
+ *                                   file that is a setting)
+ *   settings [id]                 the settings a console session records
+ *
+ * Storage: IndexedDB, database dbName (never localStorage, which holds
+ * about 5 MB per origin and already has the notebook's autosave).  Two
+ * object stores, written together in one transaction, so a tab that
  * closes in the middle of a save leaves nothing partial:
  *
  *   states    {v: 1, id, kind: 'console'|'notebook', name, kindName,
@@ -42,17 +62,17 @@
  *   payloads  {id, v: 1, data}, data a structured clone (files are
  *             Uint8Array):
  *
- *   console   {format: 'chicken-repl-session', version: 1, minReader: 1,
+ *   console   {format: consoleFormat, version: 1, minReader: 1,
  *              transcript: [[cls, text]] (cls out|err|in|sys, at most
  *              2,000,000 chars, the end kept), transcriptCut,
  *              inputs: [{t, k, end} | {eof: true, k, end}] | null,
  *              entry (the unsent line), uploads: [{name, data}],
- *              home: [{name, data}], homeNote, settings: {csirc, args},
+ *              home: [{name, data}], homeNote, settings: {id: value},
  *              saved: {build, arch, eh},
  *              packages: [url] (the packages loaded, see packages.js;
  *              absent before them)}
- *   notebook  {format: 'chicken-notebook-save', version: 1, minReader: 1,
- *              notebook (the chicken-notebook JSON text), uploads}
+ *   notebook  {format: notebookSaveFormat, version: 1, minReader: 1,
+ *              notebook (the notebook's JSON text), uploads}
  *
  * A change a reader can ignore bumps version; one it cannot bumps
  * minReader, and this code refuses anything with minReader > READER
@@ -65,35 +85,42 @@
  * What a console session keeps: its transcript, the unsent line, the
  * inputs sent to that interpreter (each with how it ended: an input
  * typed at a prompt and what followed it until the next prompt form a
- * group, done only when csi is back at a prompt), the uploaded files,
- * the regular files at the top of csi's home directory, and the .csirc
- * and arguments it ran with (recorded only).  Opening one starts a fresh
- * csi and runs again the inputs that had finished.  Not kept (non-goals):
- * the interpreter's heap (a wasm memory snapshot only works for the
- * exact build, is at least 32 MiB and leaves Emscripten's file system,
- * the streams and the clocks behind), subdirectories of home, open ports
- * and threads, the input history (shared by the page), the Settings, and
- * any automatic copy of the console.  A notebook keeps its cells with
- * outputs (up to 1 MiB per cell) and the uploaded files, not its
- * kernel's state.
+ * group, done only when the interpreter is back at a prompt), the
+ * uploaded files, the regular files at the top of its home directory,
+ * and the settings it ran with (recorded only).  Opening one starts a
+ * fresh interpreter and runs again the inputs that had finished.  Not
+ * kept (non-goals): the interpreter's heap (a wasm memory snapshot only
+ * works for the exact build, is at least 32 MiB and leaves Emscripten's
+ * file system, the streams and the clocks behind), subdirectories of
+ * home, open ports and threads, the input history (shared by the page),
+ * the Settings, and any automatic copy of the console.  A notebook keeps
+ * its cells with outputs (up to 1 MiB per cell) and the uploaded files,
+ * not its kernel's state.
  *
- *   openStore(env?, {timeoutMs}?) -> Promise<Store>, never rejected;
+ *   create(cfg) -> the store of an engine: what follows, and DB_NAME,
+ *     CHANNEL, PING_KEY, CONSOLE_FORMAT, NOTEBOOK_SAVE_FORMAT,
+ *     NOTEBOOK_FORMAT, PROMPT_END (cfg's), trimTranscript(chunks, max),
+ *     stripTrailingPrompt(chunks), checkFiles(list, warnings),
+ *     checkConsole(obj), checkNotebookSave(obj), fromFile(text),
+ *     broadcast(env, msg) and
+ *     openStore(env?, {timeoutMs}?) -> Promise<Store>, never rejected;
  *     Store {mode: 'idb'|'readonly'|'none', reason, list(kind), get(id),
  *            put({kind, name, data, summary, id?, expectRev?, keepName?}),
  *            rename(id, name), remove(id), reinsert(removed), estimate(), onChange(f)}
- *   createInputLog(), planReplay(entries), checkConsole(obj),
- *   checkNotebookSave(obj), cleanMeta(row), toFile(kind, meta, data),
- *   fromFile(text), cleanName(s), nameKey(s), uniqueName(base, keys),
- *   and the helpers below. */
+ *   createInputLog(), planReplay(entries), cleanMeta(row),
+ *   toFile(kind, meta, data), cleanName(s), nameKey(s),
+ *   uniqueName(base, keys), and the helpers below. */
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.ChickenSessionStore = factory();
+  else {
+    const W = root.WasmWeb || (root.WasmWeb = {});
+    W.SessionStore = root.ChickenSessionStore = factory();
+  }
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const DB_NAME = 'chicken-repl', DB_VERSION = 1, RECORD_V = 1;
-  const CONSOLE_FORMAT = 'chicken-repl-session', NOTEBOOK_SAVE_FORMAT = 'chicken-notebook-save';
+  const DB_VERSION = 1, RECORD_V = 1;
   const FORMAT_VERSION = 1;
   const READER = 1;                     // the highest minReader this code reads
   const MiB = 1024 * 1024;
@@ -109,16 +136,32 @@
   });
   const { NAME_MAX, TRANSCRIPT_MAX, INPUTS_MAX, INPUTS_CHARS, INPUT_MAX, ENTRY_MAX, SETTING_MAX,
           FILE_MAX, FILES_BYTES, FILES_COUNT, NOTEBOOK_MAX, OPEN_TIMEOUT_MS } = LIMITS;
-  const CHANNEL = 'chicken-repl.saves', PING_KEY = 'chicken-repl.saves.ping';
-  // csi's prompt, "#;3> ", or "#;mymod:3> " inside a module (csi.scm)
-  const PROMPT_END = /#;(?:[^\s>]*:)?\d+> $/;
-  const PROMPT_SPLIT = /(#;(?:[^\s>]*:)?\d+> )/;
   const ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
   const KINDS = ['console', 'notebook'];
   const CLASSES = ['out', 'err', 'in', 'sys'];
   const ENDS = ['pending', 'done', 'interrupted', 'exit'];
   const FILE_NAME = /^[^/\\\x00]{1,255}$/;
   const NEWER = 'saved by a newer version of this page';
+
+  // ---- the engine's names
+
+  // cfg (see the top) checked, with the channels of its notices: what
+  // the functions below that depend on the engine take first (C)
+  const NAMES = ['dbName', 'channel', 'pingKey', 'consoleFormat', 'notebookSaveFormat', 'notebookFormat'];
+  function config(cfg) {
+    const c = cfg && typeof cfg === 'object' ? cfg : {};
+    for (const k of NAMES)
+      if (typeof c[k] !== 'string' || !c[k]) throw new TypeError('session-store.js: the engine gives no ' + k);
+    return {
+      dbName: c.dbName, channel: c.channel, pingKey: c.pingKey, consoleFormat: c.consoleFormat,
+      notebookSaveFormat: c.notebookSaveFormat, notebookFormat: c.notebookFormat,
+      promptEnd: c.promptEnd instanceof RegExp ? c.promptEnd : null,
+      note: typeof c.formatNote === 'function' ? c.formatNote : text => text,
+      skipFiles: new Set(Array.isArray(c.skipFiles) ? c.skipFiles : []),
+      settings: Array.isArray(c.settings) ? c.settings.filter(k => typeof k === 'string') : [],
+      chans: new WeakMap(),             // env -> {bc, fns}
+    };
+  }
 
   // ---- names
 
@@ -249,7 +292,7 @@
     return r;
   }
   // the last max chars, with a note when the start was cut
-  function trimTranscript(chunks, max) {
+  function trimTranscript(C, chunks, max) {
     let total = 0;
     for (const c of chunks) total += c[1].length;
     if (total <= max) return { chunks: chunks.map(c => [c[0], c[1]]), cut: false };
@@ -260,18 +303,19 @@
       if (text.length <= left) { kept.unshift([cls, text]); left -= text.length; }
       else { kept.unshift([cls, text.slice(text.length - left)]); left = 0; }
     }
-    kept.unshift(['sys', '; … the start of this transcript was not saved\n']);
+    kept.unshift(['sys', C.note('… the start of this transcript was not saved') + '\n']);
     return { chunks: mergeChunks(kept), cut: true };
   }
   // without the prompt at the end: the fresh interpreter shows its own
-  function stripTrailingPrompt(chunks) {
+  function stripTrailingPrompt(C, chunks) {
     const r = chunks.map(c => [c[0], c[1]]);
-    // (notes such as "; saved …" may follow the prompt)
+    if (!C.promptEnd) return r;
+    // (notes such as "saved …" may follow the prompt)
     let i = r.length - 1;
     while (i >= 0 && r[i][0] === 'sys') i--;
     const last = r[i];
     if (last && last[0] === 'out') {
-      const m = PROMPT_END.exec(last[1]);
+      const m = C.promptEnd.exec(last[1]);
       if (m) {
         last[1] = last[1].slice(0, m.index);
         // a note put the prompt on a line of its own: not now
@@ -289,12 +333,12 @@
   // The inputs sent to one interpreter, each {t, k, end} (or {eof: true,
   // k, end}): k 'p' when typed at a prompt, 'o' otherwise (stdin for a
   // program, type-ahead, the rest of an incomplete form); end pending,
-  // then done when csi is back at a prompt (prompt()), interrupted
-  // (Stop, a crash) or exit.  An input at a prompt and those after it
-  // until the next prompt so end together: a stopped (read-line) never
-  // eats the next input when the session is replayed.  A log that grows
-  // past its limits is dropped as a whole (broken): a partial one would
-  // replay wrong.
+  // then done when the interpreter is back at a prompt (prompt()),
+  // interrupted (Stop, a crash) or exit.  An input at a prompt and those
+  // after it until the next prompt so end together: a stopped (read-line)
+  // never eats the next input when the session is replayed.  A log that
+  // grows past its limits is dropped as a whole (broken): a partial one
+  // would replay wrong.
   function createInputLog(opts) {
     const o = opts || {};
     const maxEntries = o.maxEntries || INPUTS_MAX, maxChars = o.maxChars || INPUTS_CHARS;
@@ -353,8 +397,9 @@
 
   const listNames = names => names.slice(0, 5).join(', ') + (names.length > 5 ? ' and ' + (names.length - 5) + ' more' : '');
   // [{name, data: Uint8Array}], the last of a name winning; what is not
-  // a valid file, or over the limits, is skipped with a warning
-  function checkFiles(list, warnings) {
+  // a valid file (or one the engine skips: an init file), or over the
+  // limits, is skipped with a warning
+  function checkFiles(C, list, warnings) {
     if (list == null) return [];
     if (!Array.isArray(list)) { warnings.push('A damaged file list was skipped.'); return []; }
     const byName = new Map();
@@ -363,7 +408,7 @@
       let data = f && f.data;
       if (data instanceof ArrayBuffer) data = new Uint8Array(data);
       const name = f && f.name;
-      if (typeof name !== 'string' || !FILE_NAME.test(name) || name === '.' || name === '..' || name === '.csirc' ||
+      if (typeof name !== 'string' || !FILE_NAME.test(name) || name === '.' || name === '..' || C.skipFiles.has(name) ||
           !(data instanceof Uint8Array)) { damaged++; continue; }
       byName.delete(name);
       byName.set(name, data);
@@ -404,8 +449,8 @@
       .filter((u, i, a) => a.indexOf(u) === i).slice(0, 50);
   }
   // a console session's payload -> {data, warnings}; throws Error(why)
-  function checkConsole(obj) {
-    const warnings = checkHeader(obj, CONSOLE_FORMAT, 'console session');
+  function checkConsole(C, obj) {
+    const warnings = checkHeader(obj, C.consoleFormat, 'console session');
     let transcript = [], bad = 0;
     if (Array.isArray(obj.transcript)) {
       for (const c of obj.transcript) {
@@ -414,7 +459,7 @@
       }
     } else if (obj.transcript != null) bad++;
     if (bad) warnings.push(bad === 1 ? 'A damaged transcript piece was skipped.' : bad + ' damaged transcript pieces were skipped.');
-    const t = trimTranscript(mergeChunks(transcript), TRANSCRIPT_MAX);
+    const t = trimTranscript(C, mergeChunks(transcript), TRANSCRIPT_MAX);
     transcript = t.chunks;
     let inputs = null;
     if (Array.isArray(obj.inputs) && obj.inputs.length <= INPUTS_MAX) {
@@ -429,26 +474,26 @@
     const settings = isPlain(obj.settings) ? obj.settings : {};
     const saved = isPlain(obj.saved) ? obj.saved : {};
     const data = {
-      format: CONSOLE_FORMAT, version: obj.version, minReader: obj.minReader == null ? 1 : obj.minReader,
+      format: C.consoleFormat, version: obj.version, minReader: obj.minReader == null ? 1 : obj.minReader,
       transcript, transcriptCut: !!obj.transcriptCut || t.cut,
       inputs,
       entry: shortString(obj.entry, ENTRY_MAX),
-      uploads: checkFiles(obj.uploads, warnings),
-      home: checkFiles(obj.home, warnings),
+      uploads: checkFiles(C, obj.uploads, warnings),
+      home: checkFiles(C, obj.home, warnings),
       homeNote: typeof obj.homeNote === 'string' && obj.homeNote.length <= 1000 ? obj.homeNote : null,
-      settings: { csirc: shortString(settings.csirc, SETTING_MAX), args: shortString(settings.args, SETTING_MAX) },
+      settings: Object.fromEntries(C.settings.map(k => [k, shortString(settings[k], SETTING_MAX)])),
       saved: { build: shortString(saved.build, 200), arch: shortString(saved.arch, 200), eh: shortString(saved.eh, 200) },
       packages: checkPackages(obj.packages),
     };
     return { data, warnings };
   }
   // a saved notebook's payload -> {data, warnings}; its notebook text is
-  // parsed (and sanitized) by notebook.js with ChickenNotebookLib.fromJson
-  function checkNotebookSave(obj) {
-    const warnings = checkHeader(obj, NOTEBOOK_SAVE_FORMAT, 'notebook');
+  // parsed (and sanitized) by notebook.js with WasmWeb.NotebookLib.fromJson
+  function checkNotebookSave(C, obj) {
+    const warnings = checkHeader(obj, C.notebookSaveFormat, 'notebook');
     if (typeof obj.notebook !== 'string' || obj.notebook.length > NOTEBOOK_MAX) throw new Error('its notebook is missing or damaged');
-    const data = { format: NOTEBOOK_SAVE_FORMAT, version: obj.version, minReader: obj.minReader == null ? 1 : obj.minReader,
-                   notebook: obj.notebook, uploads: checkFiles(obj.uploads, warnings) };
+    const data = { format: C.notebookSaveFormat, version: obj.version, minReader: obj.minReader == null ? 1 : obj.minReader,
+                   notebook: obj.notebook, uploads: checkFiles(C, obj.uploads, warnings) };
     return { data, warnings };
   }
   // what the list shows of a console session
@@ -497,20 +542,20 @@
     const obj = Object.assign({}, data, { name: meta.name, created: meta.created || null, modified: meta.modified || null });
     return JSON.stringify(obj, (k, v) => (v instanceof Uint8Array ? { $b64: b64encode(v) } : v));
   }
-  function fromFile(text) {
+  function fromFile(C, text) {
     let obj;
     try { obj = JSON.parse(text); } catch (e) { throw new Error('it is not valid JSON'); }
-    if (isPlain(obj) && obj.format === CONSOLE_FORMAT) {
+    if (isPlain(obj) && obj.format === C.consoleFormat) {
       const files = l => (Array.isArray(l) ? l.map(f => (isPlain(f) && isPlain(f.data) && typeof f.data.$b64 === 'string'
         ? { name: f.name, data: b64decode(f.data.$b64) } : f)) : l);
       const decoded = Object.assign({}, obj, { uploads: files(obj.uploads), home: files(obj.home) });
-      const { data, warnings } = checkConsole(decoded);
+      const { data, warnings } = checkConsole(C, decoded);
       return { kind: 'console', name: cleanName(obj.name), data, warnings };
     }
-    if (isPlain(obj) && obj.format === 'chicken-notebook') {
+    if (isPlain(obj) && obj.format === C.notebookFormat) {
       const title = isPlain(obj.meta) && typeof obj.meta.title === 'string' ? cleanName(obj.meta.title) : '';
       return { kind: 'notebook', name: title,
-               data: { format: NOTEBOOK_SAVE_FORMAT, version: 1, minReader: 1, notebook: text, uploads: [] }, warnings: [] };
+               data: { format: C.notebookSaveFormat, version: 1, minReader: 1, notebook: text, uploads: [] }, warnings: [] };
     }
     throw new Error('it is neither a console session nor a notebook');
   }
@@ -518,30 +563,29 @@
   // ---- cross-tab notices
 
   const TAB = newId();
-  const chans = new WeakMap();          // env -> {bc, fns}
   function validMsg(m) {
     return isPlain(m) && m.v === 1 && ['put', 'delete', 'rename'].includes(m.op) &&
       (typeof m.id === 'string' || typeof m.id === 'number') && typeof m.from === 'string';
   }
-  function channel(env) {
-    let c = chans.get(env);
+  function channel(C, env) {
+    let c = C.chans.get(env);
     if (c) return c;
     c = { bc: null, fns: new Set() };
-    chans.set(env, c);
+    C.chans.set(env, c);
     const deliver = m => {
       if (!validMsg(m) || m.from === TAB) return;
       for (const f of c.fns) { try { f(m); } catch (e) { /* the listener's problem */ } }
     };
     try {
       if (typeof env.BroadcastChannel === 'function') {
-        c.bc = new env.BroadcastChannel(CHANNEL);
+        c.bc = new env.BroadcastChannel(C.channel);
         c.bc.onmessage = e => deliver(e.data);
         return c;
       }
     } catch (e) { c.bc = null; }
     try {
       env.addEventListener('storage', e => {
-        if (e.key !== PING_KEY || !e.newValue) return;
+        if (e.key !== C.pingKey || !e.newValue) return;
         let m;
         try { m = JSON.parse(e.newValue); } catch (x) { return; }
         deliver(m);
@@ -549,11 +593,11 @@
     } catch (e) { /* no notices then */ }
     return c;
   }
-  function broadcast(env, msg) {
-    const c = channel(env);
+  function broadcast(C, env, msg) {
+    const c = channel(C, env);
     const m = Object.assign({ v: 1 }, msg, { from: TAB });
     if (c.bc) { try { c.bc.postMessage(m); } catch (e) { /* closed */ } return; }
-    try { env.localStorage.setItem(PING_KEY, JSON.stringify(Object.assign({}, m, { t: Date.now() }))); }
+    try { env.localStorage.setItem(C.pingKey, JSON.stringify(Object.assign({}, m, { t: Date.now() }))); }
     catch (e) { /* no storage: no notices */ }
   }
 
@@ -586,7 +630,7 @@
     };
   }
 
-  function idbStore(env, idb, db0, mode, reason) {
+  function idbStore(C, env, idb, db0, mode, reason) {
     let db = null, reopening = null;
     function adopt(d) {
       db = d;
@@ -601,7 +645,7 @@
         reopening = new Promise((resolve, reject) => {
           let req, late = false;
           const fail = why => reject(new StoreError('unavailable', why));
-          try { req = mode === 'readonly' ? idb.open(DB_NAME) : idb.open(DB_NAME, DB_VERSION); }
+          try { req = mode === 'readonly' ? idb.open(C.dbName) : idb.open(C.dbName, DB_VERSION); }
           catch (e) { fail('site data is blocked for this page'); return; }
           const timer = setTimeout(() => { late = true; fail('the browser did not open its storage in time'); }, OPEN_TIMEOUT_MS);
           req.onupgradeneeded = e => { try { migrate(req.result, e.oldVersion); } catch (x) { /* aborts the open */ } };
@@ -649,7 +693,7 @@
       }));
     }
     const readonlyErr = () => Promise.reject(new StoreError('readonly', reason));
-    const notify = msg => broadcast(env, msg);
+    const notify = msg => broadcast(C, env, msg);
 
     function list(kind) {
       return txn(['states'], 'readonly', (tx, done, abort, step) => {
@@ -796,7 +840,7 @@
       list, get, put, rename, remove, reinsert,
       estimate: () => estimate(env),
       onChange(fn) {
-        const c = channel(env);
+        const c = channel(C, env);
         c.fns.add(fn);
         return () => c.fns.delete(fn);
       },
@@ -804,7 +848,7 @@
   }
 
   // never rejects: a store of mode 'none' says why nothing can be kept
-  function openStore(env, opts) {
+  function openStore(C, env, opts) {
     env = env || globalThis;
     const timeoutMs = (opts && opts.timeoutMs) || OPEN_TIMEOUT_MS;
     return new Promise(resolve => {
@@ -816,16 +860,16 @@
         if (finished) return false;
         finished = true;
         clearTimeout(timer);
-        if (s.mode !== 'none') channel(env);
+        if (s.mode !== 'none') channel(C, env);
         resolve(s);
         return true;
       };
       const opened = (req, mode, reason) => () => {
         const db = req.result;
-        if (!finish(idbStore(env, idb, db, mode, reason))) { try { db.close(); } catch (e) { /* closed */ } }
+        if (!finish(idbStore(C, env, idb, db, mode, reason))) { try { db.close(); } catch (e) { /* closed */ } }
       };
       let req;
-      try { req = idb.open(DB_NAME, DB_VERSION); }
+      try { req = idb.open(C.dbName, DB_VERSION); }
       catch (e) { finish(noneStore('site data is blocked for this page', env)); return; }
       timer = setTimeout(() => finish(noneStore(blockedReason || 'the browser did not open its storage in time', env)), timeoutMs);
       req.onupgradeneeded = e => {
@@ -840,7 +884,7 @@
         if (name === 'VersionError') {
           // saved by a newer page: read them as they are
           let r2;
-          try { r2 = idb.open(DB_NAME); }
+          try { r2 = idb.open(C.dbName); }
           catch (x) { finish(noneStore('site data is blocked for this page', env)); return; }
           r2.onsuccess = opened(r2, 'readonly', MESSAGES.readonly);
           r2.onerror = ev => {
@@ -854,12 +898,35 @@
     });
   }
 
-  return {
-    DB_NAME, DB_VERSION, RECORD_V, CONSOLE_FORMAT, NOTEBOOK_SAVE_FORMAT, FORMAT_VERSION, READER,
-    CHANNEL, PING_KEY, PROMPT_END, PROMPT_SPLIT, ID_RE, LIMITS,
+  // what depends on no engine
+  const api = {
+    DB_VERSION, RECORD_V, FORMAT_VERSION, READER, ID_RE, LIMITS,
     cleanName, nameKey, kindName, uniqueName, newId, sizeOf, fmtSize, fmtDate, fingerprint,
-    errorCode, StoreError, mergeChunks, trimTranscript, stripTrailingPrompt,
-    createInputLog, planReplay, b64encode, b64decode, checkFiles, checkConsole, checkPackages, checkNotebookSave,
-    consoleSummary, cleanMeta, toFile, fromFile, openStore, broadcast, TAB,
+    errorCode, StoreError, mergeChunks, createInputLog, planReplay, b64encode, b64decode, checkPackages,
+    consoleSummary, cleanMeta, toFile, TAB,
   };
+
+  // the store of an engine: api, its names and the functions that need
+  // them; one per cfg, so that the page's scripts share its channels
+  const stores = new WeakMap();
+  function create(cfg) {
+    if (cfg && typeof cfg === 'object' && stores.has(cfg)) return stores.get(cfg);
+    const C = config(cfg);
+    const S = Object.freeze(Object.assign({}, api, {
+      DB_NAME: C.dbName, CHANNEL: C.channel, PING_KEY: C.pingKey, CONSOLE_FORMAT: C.consoleFormat,
+      NOTEBOOK_SAVE_FORMAT: C.notebookSaveFormat, NOTEBOOK_FORMAT: C.notebookFormat, PROMPT_END: C.promptEnd,
+      trimTranscript: (chunks, max) => trimTranscript(C, chunks, max),
+      stripTrailingPrompt: chunks => stripTrailingPrompt(C, chunks),
+      checkFiles: (list, warnings) => checkFiles(C, list, warnings),
+      checkConsole: obj => checkConsole(C, obj),
+      checkNotebookSave: obj => checkNotebookSave(C, obj),
+      fromFile: text => fromFile(C, text),
+      openStore: (env, opts) => openStore(C, env, opts),
+      broadcast: (env, msg) => broadcast(C, env, msg),
+    }));
+    stores.set(cfg, S);
+    return S;
+  }
+
+  return Object.assign({ create }, api);
 });

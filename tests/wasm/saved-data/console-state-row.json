@@ -1,0 +1,20 @@
+{
+ "v": 1,
+ "id": "soqzhef8wmwun6nhl",
+ "kind": "console",
+ "name": "fixture console",
+ "kindName": "console\u0000fixture console",
+ "created": "2026-11-24T11:59:31.689Z",
+ "modified": "2026-11-24T11:59:31.689Z",
+ "rev": 1,
+ "size": 4083,
+ "build": "6c6e7a28-4280894496",
+ "arch": "wasm64",
+ "summary": {
+  "inputs": 6,
+  "replayable": 6,
+  "files": 2,
+  "chars": 693,
+  "cut": false
+ }
+}

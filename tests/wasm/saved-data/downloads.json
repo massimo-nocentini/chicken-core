@@ -1,0 +1,6 @@
+{
+ "console-row-download.chicken-session.json": "fixture-console.chicken-session.json",
+ "notebook-v2.json": "fixture-notebook.json",
+ "notebook-v2.scm": "fixture-notebook.scm",
+ "notebook-row-download.json": "fixture-notebook.json"
+}

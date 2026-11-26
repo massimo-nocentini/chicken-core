@@ -1,4 +1,4 @@
-/* nb-kernel.js - the page's client of the notebook kernel (webnb.scm)
+/* nb-kernel.js - the page's client of the notebook kernel
  *
  * Copyright (c) 2026, The CHICKEN Team
  * All rights reserved.
@@ -24,89 +24,105 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* UMD: a CommonJS module in node (tests), the global ChickenNotebookKernel
- * in the page (after states.js).  No DOM: it only needs a Worker-like
- * object running repl-worker.js.
+/* UMD: a CommonJS module in node (tests), WasmWeb.NotebookKernel in the
+ * page (after states.js), also as the global ChickenNotebookKernel, its
+ * old name.  No DOM: it only needs a Worker-like object running
+ * repl-worker.js.
  *
- *   const k = ChickenNotebookKernel.create({
+ *   const k = WasmWeb.NotebookKernel.create({
  *     createWorker,   () => Worker-like (postMessage, terminate, onmessage, onerror,
  *                     onmessageerror)
  *     getModule,      () => Promise<WebAssembly.Module> (optional)
  *     init,           () => the engine's fields of the worker's init
- *                     message: for csi, {args, csirc} (engine-page.js's
- *                     kernel.initFields: the settings' csi arguments
- *                     the kernel can use, and the text for ~/.csirc or
- *                     null)
+ *                     message (engine-page.js's kernel.initFields)
  *     files,          () => [{path, data}] written before the kernel starts
  *     sliceMs,        () => time slice in ms (optional)
+ *     languages,      the languages of the cells (plugin.languages, or
+ *                     their ids): a cell keeps its lang when it is one
+ *                     of them, else it has the first (none without
+ *                     them)
+ *     encodeRequest,  req => the text of the worker's request message
+ *                     for req, {op: 'run', rid, name, code, lang} (the
+ *                     default: req as JSON)
+ *     benignStatuses, the statuses a cell ends with and the queue goes
+ *                     on (['ok', 'reset'])
+ *     stopOnError,    a cell that ends with another status cancels the
+ *                     queue (true)
+ *     startupEvent,   {EV: {ok, errorText, logKind}}: the kernel's events
+ *                     EV that report how the engine's startup went (its
+ *                     init file, say), with a status, ok or not, and
+ *                     the error; each is logged as logKind, with the
+ *                     text ok, or the error's (errorText without one)
+ *                     (none)
+ *     doneExtras,     fields => the engine's own fields of a done, from
+ *                     those of the kernel's (none)
  *     watchdogMs,     what a Stop is for must end within this long, or the
  *                     kernel is killed (3000)
  *     watchdogCapMs,  output extends that, up to this long after the
  *                     Stop (10000)
- *     stopOnError,    a cell that does not end "ok" or "reset" cancels the
- *                     queue (true)
  *     schedule,       f => run f soon; acks are batched per call (default
  *                     the next animation frame while the page is
  *                     visible, or 250 ms should none come, else
  *                     setTimeout 0)
  *     onCell(cellId, ev), onState(state, info), onLog(kind, text) });
  *
- * The kernel is a csi of its own, "csi -n -e (##webnb#kernel)" (see
- * webnb.scm; init gives the arguments), started lazily, one cell at a
- * time: run() queues, and the next cell is sent only after the kernel
- * reported "done" for the last.
- * run(cellId, source, lang) runs a JavaScript cell when lang is 'js'
- * (in the kernel's worker: webjs.scm), a Scheme one otherwise;
- * runMany(cells) takes {cellId, source, lang} each.
+ * The kernel is an instance of the engine of its own (engine-page.js
+ * says how it starts; init gives the arguments), started lazily, one
+ * cell at a time: run() queues, and the next cell is sent only after
+ * the kernel reported "done" for the last.
+ * run(cellId, source, lang) runs a cell in the language lang (see
+ * languages); runMany(cells) takes {cellId, source, lang} each.
  *
  * Per run(), onCell gets, in this order,
  *   queued {position} -> start {count, name} ->
  *     (stream {name, text} | display {mime, data, id, size} | clear | input {waiting} |
  *      lazy {op, sid, parent, mime, data, size, dot, how})*
- *     -> done {status, count, ms, wallMs, values, error, module, code, reason, message}
+ *     -> done {status, count, ms, wallMs, values, error, (doneExtras'), code, reason, message}
  * or queued -> cancelled {reason}; run() resolves with the done or
  * cancelled event and never rejects.
  *
- * Later, what the cell left to run (a Scheme procedure it gave
- * JavaScript, a timer or a promise reaction of a JavaScript cell) is
- * attributed to it: each such callback that runs after the cell's done
- * (or inside another cell's js-await) gives the cell, in this order,
+ * Later, what the cell left to run (the engine's callbacks: a timer,
+ * say; engine-page.js says which) is attributed to it: each such
+ * callback that runs after the cell's done (or while another cell
+ * waits for a promise) gives the cell, in this order,
  *   async {op: 'start'} -> (stream | display | clear, with async: true)*
  *     -> async {op: 'done', status, error}
- * where status is ok, error (error as a done's), interrupted, reset or
- * killed (the kernel went away meanwhile).  They never change the
- * cell's status or count, never resolve run() and never cancel the
- * queue.  A display has a size when its data was too large to send
- * (the page shows no more than 4 MB, states.js's DISPLAY_MAX): the
- * number of characters, and data is empty.  done.status is ok, error,
- * incomplete, interrupted or reset (from the kernel), or killed
- * (reason: unresponsive, restart or disposed), exited (code) or crashed
- * (message), when the kernel went away; its other fields are those
- * above, of the types above, whatever else the kernel's done has.
+ * where status is ok, error (error as a done's), interrupted, another
+ * of the engine's, or killed (the kernel went away meanwhile).  They
+ * never change the cell's status or count, never resolve run() and
+ * never cancel the queue.  A display has a size when its data was too
+ * large to send (the page shows no more than 4 MB, states.js's
+ * DISPLAY_MAX): the number of characters, and data is empty.
+ * done.status is ok, error, incomplete, interrupted or another of the
+ * engine's (from the kernel), or killed (reason: unresponsive, restart
+ * or disposed), exited (code) or crashed (message), when the kernel
+ * went away; its other fields are those above, of the types above
+ * (doneExtras gives the engine's own), whatever else the kernel's done
+ * has.
  *
  * Every event is untrusted (a cell can write them too): one that is no
  * object with a string "ev" is logged, and events are routed strictly
  * by rid.  A display or clear event reaches the current cell only when
  * the rid is its own and its start came, or the cell of the innermost
  * attributed call running (below) when the rid is that call's; a
- * display of a null rid (.csirc's) is logged, and any other is a
+ * display of a null rid (the startup's) is logged, and any other is a
  * protocol error.  A lazy event reaches only the current cell, when the
  * rid is its own and its start came, and is a protocol error otherwise
  * (a callback's too).  A done of another rid than the current cell's
  * is logged and ignored: it does not end the cell.  What the client
  * logs of an event is clipped to 200 characters.
  *
- * A value of the cell that is a lazy stream is shown as it arrives
- * (webnb.scm): lazy events with op "open" (a stream begins, sid, an
- * element of the stream parent, or the value itself when parent is
- * null), "item" (an element of sid, as a display: mime, data, size;
- * dot when it ends an improper one) and "end" (how: "end", or
- * "stopped" by Stop, after which the cell ends "ok").  A stream still
+ * A value of the cell that is a lazy stream (when the engine has them)
+ * is shown as it arrives: lazy events with op "open" (a stream begins,
+ * sid, an element of the stream parent, or the value itself when
+ * parent is null), "item" (an element of sid, as a display: mime,
+ * data, size; dot when it ends an improper one) and "end" (how: "end",
+ * or "stopped" by Stop, after which the cell ends "ok").  A stream still
  * open when the cell is done was ended by an error.
  *
  * onState(state, {queued, current, version, reason, lazy, callback}):
  * off, starting, idle, busy, sleeping, input (the cell reads stdin),
- * paused (a lazy stream waits for lazy()), awaiting (js-await waits for
+ * paused (a lazy stream waits for lazy()), awaiting (the cell waits for
  * a promise; Stop interrupts it), dead (exited, crashed or killed;
  * the next run() respawns it) or unavailable (the kernel could not
  * start: no module, or the worker failed or crashed before it was
@@ -116,12 +132,11 @@
  * busy, sleeping or awaiting, and Stop interrupts it, with the watchdog
  * as for a cell.  The cells run() meanwhile wait ("queued") until the
  * attributed call running then ends, which Stop cancels, and no
- * longer: the kernel takes a request before its next call from
- * JavaScript, so callbacks that come faster than they end (a busy
- * setInterval) cannot keep a cell, such as one that clears the
- * interval, from running.  lazy(cmd) pauses the lazy stream
- * (LAZY_PAUSE), or, when paused, gets its next element (LAZY_NEXT) or
- * lets it go on (LAZY_GO).
+ * longer: the kernel takes a request before its next callback, so
+ * callbacks that come faster than they end (a busy setInterval) cannot
+ * keep a cell, such as one that clears the interval, from running.
+ * lazy(cmd) pauses the lazy stream (LAZY_PAUSE), or, when paused, gets
+ * its next element (LAZY_NEXT) or lets it go on (LAZY_GO).
  *
  * Stop posts the worker's interrupt and arms a hard deadline: what it
  * is for (the cell, or the callback) must end within watchdogMs.  The
@@ -143,17 +158,18 @@
  * running kernel's file system (creating directories), if there is
  * one: files() gives those of the next kernel.
  *
- * onLog(kind, text): stdout and stderr outside any cell (.csirc, whose
- * text displays are logged as stdout, and others as display; the
- * callbacks attributed to no cell: JavaScript functions registered
- * while no cell ran, event listeners, the continuations of a native
- * await after their cell ended), csirc (its result), kernel (restarts
- * and exits) and protocol (anything the kernel sent that makes no
- * sense). */
+ * onLog(kind, text): stdout and stderr outside any cell (the engine's
+ * startup, whose text displays are logged as stdout, and others as
+ * display; the callbacks attributed to no cell), a startup event's
+ * logKind (how the startup went), kernel (restarts and exits) and
+ * protocol (anything the kernel sent that makes no sense). */
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory(require('./states.js'));
-  else root.ChickenNotebookKernel = factory(root.ChickenWebStates);
+  else {
+    const W = root.WasmWeb || (root.WasmWeb = {});
+    W.NotebookKernel = root.ChickenNotebookKernel = factory(W.States);
+  }
 })(typeof self !== 'undefined' ? self : this, function (States) {
   'use strict';
 
@@ -171,6 +187,12 @@
   });
   const isCount = n => Number.isInteger(n) && n >= 0;
   const clip = (s, n) => (s.length > n ? s.slice(0, n) + '...' : s);
+  const own = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+  // a cell's request, without the engine's encodeRequest
+  const jsonRequest = req => JSON.stringify(req);
+  // the statuses a cell ends with and the queue goes on, without the
+  // engine's benignStatuses
+  const BENIGN = ['ok', 'reset'];
 
   // Run f soon: at the next animation frame while the page is visible
   // (also when it goes hidden before that frame), else at once
@@ -190,6 +212,12 @@
     const onCell = (id, ev) => call(o.onCell, id, ev);
     const log = (kind, text) => call(o.onLog, kind, text);
     const get = (f, dflt) => { if (!f) return dflt; const v = f(); return v === undefined ? dflt : v; };
+    // the engine's: the ids of the languages, requests, statuses and
+    // startup events
+    const langs = (o.languages || []).map(l => (l && typeof l === 'object' ? l.id : l));
+    const encodeRequest = o.encodeRequest || jsonRequest;
+    const benign = new Set(o.benignStatuses || BENIGN);
+    const startup = o.startupEvent || {};
 
     let w = null, gen = 0, ready = false, hello = false, info = null;
     let state = 'off', reason = null, lastState = '', lazy = false;
@@ -264,15 +292,19 @@
       disarm();
       showInput(cur, false);
       const ev = { type: 'done', status: String(fields.status), count: cur.count, ms: null,
-                   wallMs: Math.round(now() - cur.t0), values: null, error: null, module: null };
+                   wallMs: Math.round(now() - cur.t0), values: null, error: null };
       if (isCount(fields.ms)) ev.ms = fields.ms;
       if (Array.isArray(fields.values)) ev.values = fields.values.map(String);
       if (fields.error && typeof fields.error === 'object') ev.error = fields.error;
-      if (typeof fields.module === 'string') ev.module = fields.module;
+      // (the engine's own fields come after these, which they never replace)
+      if (o.doneExtras) {
+        const extra = o.doneExtras(fields) || {};
+        for (const k of Object.keys(extra)) if (!own(ev, k)) ev[k] = extra[k];
+      }
       for (const k of ['code', 'reason', 'message']) if (fields[k] !== undefined) ev[k] = fields[k];
       onCell(cur.cellId, ev);
       cur.resolve(ev);
-      if (fromKernel && ev.status !== 'ok' && ev.status !== 'reset' && o.stopOnError)
+      if (fromKernel && !benign.has(ev.status) && o.stopOnError)
         cancelQueue('previous cell failed');
       return ev;
     }
@@ -383,7 +415,7 @@
             if (top.cellId != null) onCell(top.cellId, { type: 'stream', name, text: m.text, async: true });
             else log(name, m.text);
           }
-          // (before its start: a call from JavaScript the idle kernel ran)
+          // (before its start: a callback the idle kernel ran)
           else if (current && current.started) onCell(current.cellId, { type: 'stream', name, text: m.text });
           else log(name, m.text);
         }
@@ -500,10 +532,6 @@
         settleStart();
         pump();
         break;
-      case 'csirc':
-        log('csirc', ev.status === 'ok' ? '~/.csirc loaded'
-                                        : (ev.error && ev.error.text) || 'Error in ~/.csirc');
-        break;
       case 'start':
         checkRid(ev);
         if (current && ev.rid === current.rid) {
@@ -521,7 +549,7 @@
           else if (ev.ev !== 'clear') logDisplay(ev);
         } else if (ofCurrent(ev)) {
           onCell(current.cellId, ev.ev === 'clear' ? { type: 'clear' } : display(ev));
-        } else if (ev.rid == null) {    // .csirc: no cell to show it in
+        } else if (ev.rid == null) {    // the startup's: no cell to show it in
           if (ev.ev !== 'clear') logDisplay(ev);
         } else if (!current) {
           log('protocol', ev.ev + ' outside a cell' + (ev.mime != null ? ' (' + clip(String(ev.mime), 100) + ')' : ''));
@@ -575,13 +603,21 @@
           pump();
         }
         break;
-      default: log('protocol', clip(JSON.stringify(ev), 200));
+      default: if (!startupEvent(ev)) log('protocol', clip(JSON.stringify(ev), 200));
       }
+    }
+
+    // an event of the engine's startup (startupEvent): how it went
+    function startupEvent(ev) {
+      const s = own(startup, ev.ev) ? startup[ev.ev] : null;
+      if (!s) return false;
+      log(s.logKind, ev.status === 'ok' ? s.ok : (ev.error && ev.error.text) || s.errorText);
+      return true;
     }
 
     // (held while an attributed callback runs, so that Stop can cancel
     // the queue, until its async-done: the kernel then takes the
-    // request before its next call from JavaScript)
+    // request before its next callback)
     function pump() {
       if (!hello || current || !queue.length || disposed || frames.length) return;
       const q = queue.shift();
@@ -589,8 +625,8 @@
       current = { cellId: q.cellId, rid, count, resolve: q.resolve, t0: now(), waiting: false,
                   shown: false, hideTimer: null, started: false };
       ridCell.set(rid, q.cellId);
-      const src = typeof q.source.toWellFormed === 'function' ? q.source.toWellFormed() : q.source;
-      post({ type: 'request', text: (q.lang === 'js' ? 'js ' : 'run ') + rid + ' ' + name + '\n' + src });
+      const code = typeof q.source.toWellFormed === 'function' ? q.source.toWellFormed() : q.source;
+      post({ type: 'request', text: encodeRequest({ op: 'run', rid, name, code, lang: q.lang }) });
       onCell(q.cellId, { type: 'start', count, name });
       setState('busy');
     }
@@ -610,9 +646,9 @@
     // into a long primitive and report nothing).  Only output extends
     // it, up to watchdogCapMs after the Stop.  The cell ends (finish),
     // the callback with its async-done (the kernel may go straight on
-    // to the next call from JavaScript), with the IDLE that follows it
-    // (one attributed to nothing has no async-done), or with the start
-    // of a cell, which the kernel reads only once the callback ended.
+    // to the next callback), with the IDLE that follows it (one
+    // attributed to nothing has no async-done), or with the start of a
+    // cell, which the kernel reads only once the callback ended.
     function disarm() { if (watchdog) { clearTimeout(watchdog); watchdog = null; } }
     function arm() {
       stopFor = current;
@@ -662,7 +698,7 @@
             resolve(ev);
             return;
           }
-          queue.push({ cellId, source: String(source), lang: lang === 'js' ? 'js' : 'scheme', resolve });
+          queue.push({ cellId, source: String(source), lang: langs.includes(lang) ? lang : langs[0], resolve });
           onCell(cellId, { type: 'queued', position: queue.length });
           spawnIfNeeded();
           emitState();

@@ -30,19 +30,26 @@
 // without IndexedDB (no IndexedDB, blocked site data, an open that never
 // answers) and the cross-tab notice without BroadcastChannel.  The
 // store over a real IndexedDB is tested in the browser
-// (tests/wasm/page.spec.mjs).  session-store.js is read from WEB_DIR
-// (build-wasm/web), else from emscripten/web.  Other arguments are
-// ignored.  Exits with status 1 if any case fails.
+// (tests/wasm/page.spec.mjs).  session-store.js, and engine-page.js,
+// whose CHICKEN names and formats it is created with (create), are
+// each read from WEB_DIR (build-wasm/web) when it has them, else from
+// emscripten/web.  Other arguments are ignored.  Exits with status 1
+// if any case fails.
 
 'use strict';
 const fs = require('fs');
 const path = require('path');
 
-const fromWeb = process.argv[2] ? path.join(path.resolve(process.argv[2]), 'session-store.js') : null;
-const file = fromWeb && fs.existsSync(fromWeb) ? fromWeb
-  : path.join(__dirname, '..', '..', 'emscripten', 'web', 'session-store.js');
-const SS = require(file);
-console.log('# ' + file);
+// the page's scripts in the source tree, by name: the one place that
+// knows where they are
+const webSrc = f => path.join(__dirname, '..', '..', 'emscripten', 'web', f);
+// a script, by name: WEB_DIR's when it has it, else the source tree's
+const webDir = process.argv[2] ? path.resolve(process.argv[2]) : null;
+const fromWeb = f => (webDir && fs.existsSync(path.join(webDir, f)) ? path.join(webDir, f) : webSrc(f));
+const Store = require(fromWeb('session-store.js'));
+const Engine = require(fromWeb('engine-page.js'));
+const SS = Store.create(Engine.sessions);
+console.log('# ' + fromWeb('session-store.js') + ', ' + fromWeb('engine-page.js'));
 
 let failures = 0, passes = 0;
 async function check(name, f) {
@@ -69,10 +76,36 @@ const minimal = over => Object.assign({ format: 'chicken-repl-session', version:
                                         inputs: [], entry: '', uploads: [], home: [] }, over);
 
 (async () => {
+  await check('create: CHICKEN\'s names and formats; nothing opens or reads a saved state without them', () => {
+    eq([SS.DB_NAME, SS.DB_VERSION, SS.CHANNEL, SS.PING_KEY, SS.CONSOLE_FORMAT, SS.NOTEBOOK_SAVE_FORMAT, SS.NOTEBOOK_FORMAT],
+       ['chicken-repl', 1, 'chicken-repl.saves', 'chicken-repl.saves.ping', 'chicken-repl-session', 'chicken-notebook-save',
+        'chicken-notebook'], 'names');
+    eq([Engine.sessions.settings, Engine.sessions.skipFiles, Engine.sessions.downloadSuffix, Engine.sessions.formatNote('x')],
+       [['csirc', 'args'], ['.csirc'], '.chicken-session.json', '; x'], 'the rest of CHICKEN\'s');
+    assert(Object.isFrozen(SS) && Store.create(Engine.sessions) === SS, 'one store per engine, frozen');
+    for (const f of ['openStore', 'broadcast', 'checkConsole', 'checkNotebookSave', 'checkFiles', 'fromFile', 'trimTranscript',
+                     'stripTrailingPrompt', 'DB_NAME', 'CHANNEL', 'PING_KEY', 'CONSOLE_FORMAT', 'PROMPT_END', 'PROMPT_SPLIT'])
+      assert(!(f in Store), 'not without an engine: ' + f);
+    throws(() => Store.create({}), /the engine gives no dbName/, 'no names');
+    throws(() => Store.create(Object.assign({}, Engine.sessions, { pingKey: '' })), /no pingKey/, 'a name missing');
+    // another engine's: its names, its note and settings, no prompt
+    const O = Store.create({ dbName: 'o-repl', channel: 'o.saves', pingKey: 'o.ping', consoleFormat: 'o-session',
+                             notebookSaveFormat: 'o-notebook-save', notebookFormat: 'o-notebook', formatNote: t => '-- ' + t,
+                             skipFiles: ['init.o'], settings: ['init'] });
+    const c = O.checkConsole(minimal({ format: 'o-session', transcript: [['out', 'x\n#;1> ']], settings: { init: 'i', csirc: 'c' },
+                                       uploads: [{ name: 'init.o', data: new Uint8Array(1) }, { name: '.csirc', data: new Uint8Array(1) }] }));
+    eq([c.data.format, c.data.settings, c.data.uploads.map(f => f.name)], ['o-session', { init: 'i' }, ['.csirc']], 'checkConsole');
+    eq(O.stripTrailingPrompt(c.data.transcript), [['out', 'x\n#;1> ']], 'no prompt stripped');
+    eq(O.trimTranscript([['out', 'abc']], 1).chunks[0], ['sys', '-- … the start of this transcript was not saved\n'], 'its note');
+    throws(() => O.checkConsole(minimal({})), /not a console session/, 'not CHICKEN\'s format');
+    eq(O.fromFile('{"format": "o-notebook", "cells": []}').data.format, 'o-notebook-save', 'its notebook');
+    throws(() => O.fromFile('{"format": "chicken-notebook", "cells": []}'), /neither/, 'not CHICKEN\'s notebook');
+  });
+
   await check('prompt regexes: plain and module prompts', () => {
     for (const p of ['#;3> ', '#;m:3> ', '#;srfi-1:12> ', 'abc\n#;1> ']) assert(SS.PROMPT_END.test(p), p);
     for (const p of ['#;3>', 'x> ', '#;3> x', '#;m 1:3> ']) assert(!SS.PROMPT_END.test(p), p);
-    const parts = 'a#;1> b#;m:2> c'.split(SS.PROMPT_SPLIT);
+    const parts = 'a#;1> b#;m:2> c'.split(Engine.console.promptSplit);
     eq(parts, ['a', '#;1> ', 'b', '#;m:2> ', 'c'], 'split');
     eq(parts.filter((x, i) => i % 2), ['#;1> ', '#;m:2> '], 'prompts at odd indices');
   });

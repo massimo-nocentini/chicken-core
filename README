@@ -1209,7 +1209,12 @@ _/        _/    _/    _/    _/        _/  _/    _/        _/    _/_/
     kernel tests tests/wasm/notebook-harness.js (also under Liftoff),
     these three again with "--arch=A" on the modules of the other
     architecture A of a page with two builds (wasm32 with the default
-    WASM_ARCH), and an eggs lane:
+    WASM_ARCH), the saved states' tests tests/wasm/sessions-harness.js,
+    tests/wasm/roundtrip-harness.js (the notebooks and sessions an
+    older page saved, in tests/wasm/saved-data, load and are written
+    again as they were), tests/wasm/neutral-check.js (the page's
+    scripts shared with other engines name nothing of CHICKEN's but
+    what its allow-list keeps), and an eggs lane:
     it builds csi and the REPL again, in tests-run/eggs-build of the
     build directory, with the test eggs of tests/wasm/eggs, and runs
     tests/wasm-eggs.sh (node csi, programs compiled with csc-wasm,

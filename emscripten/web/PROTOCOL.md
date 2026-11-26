@@ -328,10 +328,16 @@ displays with an attachment of `bytes: N` raw bytes after the line,
 ### The client (nb-kernel.js) today
 
 - One cell at a time: `run()` queues, and the next request is posted
-  after the kernel's `done` (and after any attributed call ends).  A
-  cell whose status is not `ok` or `reset` cancels the queue (option
-  `stopOnError`).  The client adds the statuses `killed`, `exited` and
-  `crashed`, when the kernel went away.
+  after the kernel's `done` (and after any attributed call ends), as
+  the text the engine's `encodeRequest` makes of `{op: 'run', rid,
+  name, code, lang}` (chicken's: the requests above; JSON without
+  one).  A cell whose status is not one of the engine's
+  `benignStatuses` (`ok` and `reset`, also without them) cancels the
+  queue (option `stopOnError`).  The client adds the statuses
+  `killed`, `exited` and `crashed`, when the kernel went away.  The
+  engine's `startupEvent` table names the events that report its
+  startup (chicken's `csirc`), which are logged; any other event the
+  client does not know is a protocol warning.
 - Routing: stdout and stderr go to the current cell once its `start`
   came, to the cell of the innermost `async-start` while one runs, and
   else to the log.  Events are untrusted (a cell can write them too)
@@ -348,10 +354,11 @@ displays with an attachment of `bytes: N` raw bytes after the line,
   characters.
 - The fields of `done` come from an allow-list, checked: `status` (a
   string), `ms` (a count), `values` (an array, of strings), `error`
-  (an object), `module` (a string), and `code`, `reason`, `message`;
-  `type`, `count` and `wallMs` are the client's.  A display's missing
-  or null `data` is `""`.  A cell that ends without a result gets an
-  error object of its own.
+  (an object), the engine's own (`doneExtras`: chicken's `module`, a
+  string), and `code`, `reason`, `message`; `type`, `count` and
+  `wallMs` are the client's.  A display's missing or null `data` is
+  `""`.  A cell that ends without a result gets an error object of its
+  own.
 - Its states: `off`, `starting`, `idle`, `busy`, `sleeping`, `input`,
   `paused`, `awaiting`, `dead`, `unavailable`.  A `crash` before
   `ready` makes it `unavailable`, as a worker error before `ready`
@@ -409,14 +416,18 @@ The `error` of `done` (and of `async-done`, and `csirc`):
 | `form` | integer, `"print"` or null | which form of the cell failed, or the printing of its values |
 | `line` | integer or null | the line, in the cell, of the error |
 | `chain` | [{where, proc, form}] | the call history, in csi's order (the last call last), then the cell's JavaScript frames (`form` null) |
+| `column` | integer, optional | the column, in the line, of the error (pharo's errors have it) |
+| `traceback` | string, optional | the engine's own traceback, as text (lua's errors have it) |
 
 notebook-lib.js's `cleanError` is what the page keeps of it (and what
-an imported notebook may hold).  Lua adds `traceback`, and pharo
-`column`.
+an imported notebook may hold): `column` only when it is a positive
+integer, and `traceback` only when it is a string (cut, as `text` is,
+to 65536 characters).  csi gives neither.
 
 **Planned (v2):** `{text, kind[], line, column?, form, chain: [{where,
 proc, form?}], traceback?, location?}`, with the chain's order
-(`inner-first` by default) declared in `hello.info`.
+(`inner-first` by default) declared in `hello.info`.  The page already
+keeps `column` and `traceback` (above).
 
 ## 6. Capabilities (planned, v2)
 
@@ -441,6 +452,11 @@ page hides what a missing one gates.
 | `files` | the file operations | 4 | 3 | 7 |
 | `fileIn` | file-in of uploads | no | no | yes |
 | `saves` | named saved sessions | yes | no | no |
+
+Today the page asks engine-page.js instead.  The console finds the
+prompt in the output with the engine's `console.promptEnd`,
+`promptSplit` and `detectPrompt`, each optional: without them it finds
+none there.  The page has saves only when the engine has `sessions`.
 
 ## 7. The constants
 
