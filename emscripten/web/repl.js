@@ -27,7 +27,8 @@
 /* The page side of the REPL (index.html): owns the csi worker
  * (repl-worker.js, see there for the message protocol) and the compiler
  * worker (compiler-worker.js), renders output, and handles input,
- * history, Stop, uploads and settings.  No dependencies.
+ * history, Stop, uploads and settings.  No dependencies but states.js
+ * (the run states and lazy commands), loaded before it.
  *
  * - The .wasm is compiled once here and handed to every csi worker, so
  *   Restart only instantiates.
@@ -67,8 +68,9 @@
 (function () {
   'use strict';
 
-  const RUNNING = 0, WAITING = 1, BUSY = 2, EXITED = 3, SLEEPING = 4, PAUSED = 6, AWAITING = 7;
-  const LAZY_NEXT = 1, LAZY_GO = 2, LAZY_PAUSE = 3;     // (repl-driver.js)
+  // the worker's states, and the commands of its lazy messages
+  const { RUNNING, WAITING, BUSY, EXITED, SLEEPING, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } =
+    window.ChickenWebStates;
   const TERM_LINES = 20000;             // terminal scrollback cap,
   const TERM_CHARS = 2000000;           // also for output without newlines
   const HISTORY_MAX = 500;

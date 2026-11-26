@@ -24,7 +24,8 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* The page (repl.js) owns one worker per csi session.  Messages:
+/* The page (repl.js) owns one worker per csi session.  Messages
+ * (PROTOCOL.md, beside this file, describes the whole protocol):
  *
  *   page -> worker   init {args, csirc, files, sliceMs, wasmModule},
  *                    input {text, eof}, interrupt, lazy {cmd}, ack {bytes},
@@ -44,7 +45,7 @@
  * such a batch is one message per run of output on one fd, and only
  * the last one has idle.  state 5 (IDLE) means that the kernel
  * waits for a request.  lazy {cmd} gives the printer of a lazy stream
- * a command (repl-driver.js's LAZY_*), and state's lazy says whether
+ * a command (states.js's LAZY_*), and state's lazy says whether
  * one is being printed; state 6 (PAUSED) means that it waits for one;
  * state 7 (AWAITING) means that js-await waits for a promise.
  *
@@ -96,12 +97,13 @@
  * That code finds Scheme in the global `scheme' (read-only: see
  * webjs-pre.js), and the notebook kernel's JavaScript cells are
  * evaluated here too, rewritten by js-lexer.js (imported first, for
- * repl-driver.js, and then made unreachable).  So that what a cell
- * leaves to run later writes in that cell, setTimeout, setInterval,
- * queueMicrotask and the reactions of promises (then, and so catch and
- * finally) keep the cell the function was registered in (webjs-pre.js's
- * attribute); with no cell running (the REPL, the idle kernel) they
- * are what they were.  Event listeners and the continuations of a
+ * repl-driver.js, as states.js is, and both then made
+ * unreachable).  So that what a cell leaves to run later writes in
+ * that cell, setTimeout, setInterval, queueMicrotask and the
+ * reactions of promises (then, and so catch and finally) keep the
+ * cell the function was registered in (webjs-pre.js's attribute);
+ * with no cell running (the REPL, the idle kernel) they are what
+ * they were.  Event listeners and the continuations of a
  * native await are not attributed: what they write after their cell
  * ended goes to the kernel's messages. */
 
@@ -113,7 +115,7 @@
   const q = V ? '?v=' + encodeURIComponent(V) : '';
   const D = params.get('dir') || '';
   if (!/^([a-z0-9]+\/)?$/.test(D)) throw new Error('repl-worker.js: bad module directory "' + D + '"');
-  importScripts('js-lexer.js' + q, D + 'chicken-repl.js' + q, 'repl-driver.js' + q);
+  importScripts('js-lexer.js' + q, 'states.js' + q, D + 'chicken-repl.js' + q, 'repl-driver.js' + q);
 
   // what the worker uses later, taken now: user JavaScript runs in this
   // global scope and may replace or delete any of it
@@ -299,7 +301,8 @@
   };
   for (const n of ['postMessage', 'indexedDB', 'caches', 'Worker', 'SharedWorker', 'BroadcastChannel',
                    'webkitRequestFileSystem', 'webkitRequestFileSystemSync', 'webkitResolveLocalFileSystemURL',
-                   'webkitResolveLocalFileSystemSyncURL', 'close', 'ChickenReplDriver', 'ChickenJsLexer'])
+                   'webkitResolveLocalFileSystemSyncURL', 'close', 'ChickenReplDriver', 'ChickenJsLexer',
+                   'ChickenWebStates'])
     unreach(self, n);
   // the accessor (onmessage stays null, as the own value)
   unreach(getPrototypeOf(self), 'onmessage');

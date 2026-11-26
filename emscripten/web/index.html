@@ -32,7 +32,9 @@
   a second csi worker of its own.
   session-store.js and sessions.js keep named saves of the console and
   of notebooks in the browser's IndexedDB; packages.js (with
-  package-check.js) loads packages of compiled extensions.  The build rule replaces the BUILD placeholder (in the
+  package-check.js) loads packages of compiled extensions.  states.js,
+  loaded first, has the numbers the page, the workers and csi agree on
+  (PROTOCOL.md describes their messages).  The build rule replaces the BUILD placeholder (in the
   chicken-build meta tag and the URLs below) with a build id, which the
   page passes as ?v= on every script, worker and .wasm URL, and the ARCH,
   EH and BUILDS ones with the builds the page has (WASM_WEB_ARCHS), of
@@ -1352,6 +1354,7 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; padding-to
 </dialog>
 
 <noscript><p style="padding:16px">This REPL needs JavaScript and WebAssembly.</p></noscript>
+<script src="states.js?v=@BUILD@"></script>
 <script src="session-store.js?v=@BUILD@"></script>
 <script src="package-check.js?v=@BUILD@"></script>
 <script src="packages.js?v=@BUILD@"></script>

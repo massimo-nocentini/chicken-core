@@ -30,7 +30,8 @@
  *
  * - repl.js provides window.ChickenPage (settings, storage, the compiled
  *   .wasm, uploads); notebook-lib.js the markdown renderer, the markup
- *   sanitizer and the file formats; nb-kernel.js the kernel client.
+ *   sanitizer and the file formats; nb-kernel.js the kernel client;
+ *   states.js the most of a display's data shown (DISPLAY_MAX).
  * - The kernel starts on the first visit to the tab (or the first run).
  * - Kernel output is queued per cell and rendered once per animation
  *   frame; while a cell runs, its outputs keep their first and last 512
@@ -66,10 +67,11 @@
   if (!panel) return;
   const P = window.ChickenPage, L = window.ChickenNotebookLib, K = window.ChickenNotebookKernel;
   const SS = window.ChickenSessionStore || null;
+  const States = window.ChickenWebStates || {};
 
   const STREAM_HEAD = 512 * 1024, STREAM_TAIL = 512 * 1024, OUT_HEAD = 500, OUT_TAIL = 500;
   const VALUE_MAX = 64 * 1024, VALUE_LINES = 30;
-  const DISPLAY_MAX = 4 * 1024 * 1024;
+  const DISPLAY_MAX = States.DISPLAY_MAX;
   const SAVE_OUT_MAX = 64 * 1024, SAVE_MAX = 2 * 1024 * 1024, SAVE_KEY = 'chicken-repl.notebook';
   // the named copy (sessions.js) the autosave came from: {id, rev, name, fp}
   const ORIGIN_KEY = 'chicken-repl.notebook.origin';
@@ -90,7 +92,7 @@
     statusEl.dataset.state = 'error';
     statusText.textContent = 'unavailable';
   }
-  if (!P || !L) { fail('The notebook could not start: a page script did not load. Reload the page.'); return; }
+  if (!P || !L || !DISPLAY_MAX) { fail('The notebook could not start: a page script did not load. Reload the page.'); return; }
 
   // ---- small DOM helpers
 

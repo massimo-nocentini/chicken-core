@@ -64,6 +64,8 @@ const pageHtml = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
 const { arch, sub } = moduleArch(pageHtml);
 const packageDir = (process.argv.find(a => /^--package=/.test(a)) || '').slice(10);
 const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(webDir, sub, 'chicken-repl.wasm')));
+// the states of repl-worker.js's state messages (the page's copy)
+const { WAITING, BUSY, IDLE, AWAITING } = require(path.join(webDir, 'states.js'));
 console.log('# ' + arch + ' modules in ' + path.join(webDir, sub));
 
 const prelude = `
@@ -173,7 +175,7 @@ function session(init, { autoAck = true } = {}) {
   }, ms);
   s.prompt = async ms => {
     await s.expectOut(/#;\d+> $/, ms);
-    await waitFor('WAITING', () => s.states.length > s.stateAt && s.states[s.states.length - 1] === 1, ms);
+    await waitFor('WAITING', () => s.states.length > s.stateAt && s.states[s.states.length - 1] === WAITING, ms);
   };
   s.reply = (type, id, ms) => waitFor(type + ' reply ' + id,
     () => s.msgs.find(m => m.id === id && (m.type === type || m.type === 'error')), ms);
@@ -315,7 +317,7 @@ async function packageCases() {
 
   await check('3 endless loop, interrupt, then the REPL goes on', async () => {
     S.send('(let loop () (loop))\n');
-    await waitFor('two BUSY states', () => S.states.slice(S.stateAt).filter(s => s === 2).length >= 2);
+    await waitFor('two BUSY states', () => S.states.slice(S.stateAt).filter(s => s === BUSY).length >= 2);
     const t = now();
     S.mark();
     S.post({ type: 'interrupt' });
@@ -419,7 +421,7 @@ async function packageCases() {
       const iHello = N.msgs.findIndex(m => m.type === 'output' && m.fd === 3 && /"hello"/.test(m.text));
       assert(iReady >= 0 && iReady < iHello, 'ready before hello');
       assert(events(N).map(e => e.ev).join() === 'hello,start,done', 'events ' + events(N).map(e => e.ev));
-      await waitFor('IDLE', () => N.states[N.states.length - 1] === 5);
+      await waitFor('IDLE', () => N.states[N.states.length - 1] === IDLE);
       assert(!N.msgs.some(m => m.type === 'output' && m.fd !== 3), 'no banner, no prompt');
     } finally { await N.close(); }
   });
@@ -429,7 +431,7 @@ async function packageCases() {
     try {
       await waitFor('hello', () => events(N).find(e => e.ev === 'hello'), 30000);
       N.post({ type: 'request', text: 'run 1 In[1]\n(let loop () (loop))' });
-      await waitFor('BUSY', () => N.states.filter(x => x === 2).length >= 2);
+      await waitFor('BUSY', () => N.states.filter(x => x === BUSY).length >= 2);
       N.post({ type: 'interrupt' });
       const done = await waitFor('done', () => events(N).find(e => e.ev === 'done'), 5000);
       assert(done.status === 'interrupted', 'status ' + done.status);
@@ -464,7 +466,7 @@ async function packageCases() {
     assert(!JW.error && !JW.crash, 'no worker error: ' + (JW.error || JW.crash));
     JW.send('(js-eval "Promise.reject(new Error(\'nope\')), 1")\n');
     await JW.expectOut(/Uncaught \(in promise\) Error: nope/, 1000);
-    await waitFor('WAITING', () => JW.states[JW.states.length - 1] === 1);
+    await waitFor('WAITING', () => JW.states[JW.states.length - 1] === WAITING);
     assert(!JW.error && !JW.crash, 'no worker error: ' + (JW.error || JW.crash));
     await jsEv('(+ 1 2)', '3');
   }, { uncaught: true });
@@ -493,9 +495,9 @@ async function packageCases() {
     JW.send('(js-await (js-eval "new Promise(r => setTimeout(() => r(5), 200))"))\n');
     await JW.expectOut(val('5'));
     await JW.prompt();
-    assert(JW.states.slice(JW.stateAt).includes(7), 'AWAITING: ' + JW.states.slice(JW.stateAt));
+    assert(JW.states.slice(JW.stateAt).includes(AWAITING), 'AWAITING: ' + JW.states.slice(JW.stateAt));
     JW.send('(js-await (js-eval "new Promise(() => {})"))\n');
-    await waitFor('AWAITING', () => JW.states[JW.states.length - 1] === 7);
+    await waitFor('AWAITING', () => JW.states[JW.states.length - 1] === AWAITING);
     JW.mark();
     JW.post({ type: 'interrupt' });
     await JW.expectOut(/user interrupt/, 5000);
@@ -532,15 +534,15 @@ async function packageCases() {
     assert(JW.exit === null, 'the session goes on');
   });
 
-  await check('W-NJ1 the global scheme is read-only; the lexer is out of reach', async () => {
+  await check('W-NJ1 the global scheme is read-only; the lexer and the states are out of reach', async () => {
     await jsEv('(js->list (js-eval "[typeof scheme, Object.getOwnPropertyDescriptor(self, \'scheme\').writable, ' +
-               'typeof ChickenJsLexer]"))', '("object" #f "undefined")');
+               'typeof ChickenJsLexer, typeof ChickenWebStates]"))', '("object" #f "undefined" "undefined")');
   });
 
   await check('W-NJ2 the timers and promise reactions of the REPL are what they were', async () => {
     JW.send('(js-eval "setTimeout((a, b) => console.log(a + b), 0, 1, 2)")\n');
     await JW.expectOut(val('3'), 2000);
-    await waitFor('WAITING', () => JW.states[JW.states.length - 1] === 1);
+    await waitFor('WAITING', () => JW.states[JW.states.length - 1] === WAITING);
     JW.send('(js-eval "clearTimeout(setTimeout(() => console.log(\'no\'), 10)), 1")\n');
     await JW.expectOut(val('1'));
     await JW.prompt();

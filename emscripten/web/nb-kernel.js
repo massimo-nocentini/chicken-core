@@ -24,8 +24,8 @@
  * POSSIBILITY OF SUCH DAMAGE.
 
 /* UMD: a CommonJS module in node (tests), the global ChickenNotebookKernel
- * in the page.  No DOM: it only needs a Worker-like object running
- * repl-worker.js.
+ * in the page (after states.js).  No DOM: it only needs a Worker-like
+ * object running repl-worker.js.
  *
  *   const k = ChickenNotebookKernel.create({
  *     createWorker,   () => Worker-like (postMessage, terminate, onmessage, onerror)
@@ -65,8 +65,8 @@
  * where status is ok, error (error as a done's), interrupted, reset or
  * killed (the kernel went away meanwhile).  They never change the
  * cell's status or count, never resolve run() and never cancel the
- * queue.  A display has a size when its
- * data was too large to send (the page shows no more than 4 MB): the
+ * queue.  A display has a size when its data was too large to send
+ * (the page shows no more than 4 MB, states.js's DISPLAY_MAX): the
  * number of characters, and data is empty.  done.status is ok, error,
  * incomplete, interrupted or reset (from the kernel), or killed, exited
  * or crashed (the kernel went away).
@@ -109,14 +109,13 @@
  * sense). */
 
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.ChickenNotebookKernel = factory();
-})(typeof self !== 'undefined' ? self : this, function () {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./states.js'));
+  else root.ChickenNotebookKernel = factory(root.ChickenWebStates);
+})(typeof self !== 'undefined' ? self : this, function (States) {
   'use strict';
 
-  // repl-driver.js's states
-  const RUNNING = 0, WAITING = 1, BUSY = 2, SLEEPING = 4, IDLE = 5, PAUSED = 6, AWAITING = 7;
-  const LAZY_NEXT = 1, LAZY_GO = 2, LAZY_PAUSE = 3;
+  // the worker's states, and lazy()'s commands
+  const { WAITING, SLEEPING, IDLE, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } = States;
   // after input, how long the stdin box waits for the kernel to read again
   const INPUT_HIDE_MS = 250;
 

@@ -70,7 +70,7 @@ Using it
 
 Files
   index.html, repl.js, repl-worker.js, repl-driver.js, js-lexer.js,
-  notebook.js, notebook-lib.js, nb-kernel.js,
+  states.js, notebook.js, notebook-lib.js, nb-kernel.js,
   session-store.js, sessions.js,
   packages.js, package-check.js                    the page
   chicken-repl.js / .wasm         csi (+ all core libraries and import files);

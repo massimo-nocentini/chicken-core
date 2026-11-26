@@ -25,7 +25,8 @@
  */
 
 /* UMD: a CommonJS module in node (tests), the global ChickenReplDriver in
- * a worker (importScripts, after js-lexer.js, which it takes then).
+ * a worker (importScripts, after js-lexer.js and states.js, which it
+ * takes then).
  *
  *   const drv = await ChickenReplDriver.start(createChickenRepl, options);
  *
@@ -53,11 +54,11 @@
  *                carries the notebook kernel's events (webnb.scm), one
  *                JSON object per line
  *   onState(st, lazy)  after every slice; st is one of the state
- *                constants (IDLE: the notebook kernel waits for a
- *                request; PAUSED: a lazy stream being printed waits for
- *                lazy(); AWAITING: js-await waits for a promise, until it
- *                settles or interrupt()), lazy whether one is being
- *                printed
+ *                constants (states.js's, which the driver exports too;
+ *                IDLE: the notebook kernel waits for a request; PAUSED:
+ *                a lazy stream being printed waits for lazy(); AWAITING:
+ *                js-await waits for a promise, until it settles or
+ *                interrupt()), lazy whether one is being printed
  *   onExit(code), onCrash(message)  called once; the driver is then dead
  *   onDiag(text) C-level stderr before the REPL is ready (default
  *                console.warn)
@@ -91,15 +92,14 @@
  * stderr once csi is ready. */
 
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./js-lexer.js'));
-  else root.ChickenReplDriver = factory(root.ChickenJsLexer);
-})(typeof self !== 'undefined' ? self : this, function (Lexer) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./js-lexer.js'), require('./states.js'));
+  else root.ChickenReplDriver = factory(root.ChickenJsLexer, root.ChickenWebStates);
+})(typeof self !== 'undefined' ? self : this, function (Lexer, States) {
   'use strict';
 
-  const RUNNING = 0, WAITING = 1, BUSY = 2, EXITED = 3, SLEEPING = 4, IDLE = 5, PAUSED = 6, AWAITING = 7;
+  const { RUNNING, WAITING, BUSY, EXITED, SLEEPING, IDLE, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } = States;
   // user JavaScript runs in the worker's realm and may replace it
   const max = Math.max;
-  const LAZY_NEXT = 1, LAZY_GO = 2, LAZY_PAUSE = 3;
 
   // An error's message and stack: V8's stack begins with the message,
   // JavaScriptCore's and SpiderMonkey's have the frames only.

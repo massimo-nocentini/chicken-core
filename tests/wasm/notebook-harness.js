@@ -27,7 +27,7 @@
 //
 // WEB_DIR is a built web directory (build-wasm/web).  Part L tests the
 // pure functions of the page's libraries (js-lexer.js, notebook-lib.js's
-// JavaScript cells).  Part K drives the
+// JavaScript cells) and the constants of states.js.  Part K drives the
 // kernel ("csi -n -e (##webnb#kernel)") through repl-driver.js: it posts
 // requests with post() and reads the events on fd 3.  Part C drives the
 // page's client, nb-kernel.js, against the real WEB_DIR/repl-worker.js
@@ -75,7 +75,8 @@ const Driver = require(path.join(srcWeb, 'repl-driver.js'));
 const Kernel = require(path.join(srcWeb, 'nb-kernel.js'));
 const Lexer = require(path.join(srcWeb, 'js-lexer.js'));
 const NbLib = require(path.join(srcWeb, 'notebook-lib.js'));
-const { BUSY, WAITING, SLEEPING, IDLE, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } = Driver;
+const States = require(path.join(srcWeb, 'states.js'));
+const { BUSY, WAITING, SLEEPING, IDLE, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } = States;
 const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(webDir, sub, 'chicken-repl.wasm')));
 if (!eggsOnly) console.log('# ' + arch + ' modules in ' + path.join(webDir, sub));
 
@@ -204,6 +205,35 @@ async function okJs(s, src, values, ms) {
 async function partL() {
   const rw = src => Lexer.rewrite(src).code;
   const lines = src => src.split('\n').length;
+
+  // states.js is the one place of these numbers for JavaScript; C and
+  // Scheme have theirs, which must be the same
+  await check('L-ST1 states.js: webrepl.h and the Scheme units agree; the driver and kernel export it; the page loads it first', async () => {
+    const STATES = ['RUNNING', 'WAITING', 'BUSY', 'EXITED', 'SLEEPING', 'IDLE', 'PAUSED', 'AWAITING'];
+    const LAZY = ['LAZY_NEXT', 'LAZY_GO', 'LAZY_PAUSE'];
+    eq(STATES.map(k => States[k]), [0, 1, 2, 3, 4, 5, 6, 7], 'states');
+    eq(LAZY.map(k => States[k]), [1, 2, 3], 'lazy commands');
+    eq(States.DISPLAY_MAX, 4 * 1024 * 1024, 'display cap');
+    assert(Object.isFrozen(States), 'frozen');
+    const src = f => fs.readFileSync(path.join(srcWeb, '..', f), 'utf8');
+    const h = {};
+    for (const [, k, v] of src('webrepl.h').matchAll(/\bWEBREPL_(\w+) = (\d+)/g)) h[k] = Number(v);
+    eq([...STATES, ...LAZY].map(k => h[k]), [...STATES, ...LAZY].map(k => States[k]), 'webrepl.h');
+    let n = 0;
+    for (const f of ['webio.scm', 'webnb.scm', 'webjs.scm'])
+      for (const [, kind, k, v] of src(f).matchAll(/^\(define-constant (ST|LAZY)-([A-Z]+) (\d+)\)/gm)) {
+        eq(Number(v), States[(kind === 'LAZY' ? 'LAZY_' : '') + k], f + ' ' + kind + '-' + k);
+        n++;
+      }
+    eq(n, 8, 'the Scheme constants found');
+    eq(Number((/^\(define-constant display-max (\d+)\)/m.exec(src('webnb.scm')) || [])[1]), States.DISPLAY_MAX,
+       'webnb.scm display-max');
+    eq([...STATES, ...LAZY].map(k => Driver[k]), [...STATES, ...LAZY].map(k => States[k]), 'repl-driver.js');
+    eq(LAZY.map(k => Kernel[k]), LAZY.map(k => States[k]), 'nb-kernel.js');
+    const at = f => pageHtml.indexOf('<script src="' + f + '?');
+    assert(at('states.js') >= 0 && ['repl.js', 'nb-kernel.js', 'notebook.js'].every(f => at(f) > at('states.js')),
+           'index.html loads states.js before repl.js, nb-kernel.js and notebook.js');
+  });
 
   await check('L-JS1 rewrite: top-level let, const and class become var; lines are kept', async () => {
     eq(rw('const a = 1; let b = 2'), 'var   a = 1; var b = 2', 'let and const');

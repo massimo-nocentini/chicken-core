@@ -28,7 +28,8 @@
 // MODULE_DIR holds the wasm32 chicken-repl.{js,wasm} and
 // chicken-compiler.{js,wasm} (the page's, or build-wasm/web/wasm32 with
 // WASM_WEB_ARCHS="wasm64 wasm32"); REPL_DRIVER is
-// emscripten/web/repl-driver.js.  jsc is JavaScriptCore's shell (WebKit's
+// emscripten/web/repl-driver.js (states.js, beside it, is loaded too).
+// jsc is JavaScriptCore's shell (WebKit's
 // Tools/Scripts/generate-bundle --bundle=jsc makes one, macOS has it in
 // JavaScriptCore.framework).  Safari and every iOS browser run the page's
 // wasm32 build in JavaScriptCore, whose wasm frames are several times
@@ -84,6 +85,8 @@ globalThis.TextEncoder = TextEncoder;
 
 load(modDir + '/chicken-repl.js');
 load(modDir + '/chicken-compiler.js');
+// the driver takes its constants from states.js, beside it
+load(driverJs.replace(/[^/]*$/, 'states.js'));
 load(driverJs);
 const replBytes = readFile(modDir + '/chicken-repl.wasm', 'binary');
 const compilerBytes = readFile(modDir + '/chicken-compiler.wasm', 'binary');

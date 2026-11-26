@@ -935,7 +935,7 @@
 
 (define (##webnb#display? x) (##sys#structure? x 'notebook-display))
 
-(define-constant display-max 4194304)	; the page shows no more (DISPLAY_MAX)
+(define-constant display-max 4194304)	; the page shows no more (states.js)
 
 ;; data larger than the page shows is not sent, only its size: it may
 ;; be larger than the longest string JavaScript has
