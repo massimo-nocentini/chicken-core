@@ -1611,8 +1611,8 @@ async function runBrowser(name) {
 
   await check(P + 'notebook: the Scheme highlighter', async () => {
     const r = await page.evaluate(() => {
-      const L = window.ChickenNotebookLib, bad = [];
-      const kinds = s => L.highlight(s).filter(p => p[0]).map(p => p[0] + ':' + p[1]);
+      const L = window.ChickenNotebookLib, S = window.ChickenLangScheme, bad = [];
+      const kinds = s => S.highlight(s).filter(p => p[0]).map(p => p[0] + ':' + p[1]);
       const expect = (s, want) => {
         const got = kinds(s);
         if (JSON.stringify(got) !== JSON.stringify(want)) bad.push(JSON.stringify(s) + ' gave ' + JSON.stringify(got));
@@ -1668,12 +1668,12 @@ async function runBrowser(name) {
                  '#|', '|#', '#;', '#\\', '#!', '/', '😀', 'if'];
       for (let k = 0; k < 20000; k++) { let s = ''; for (let m = rnd(24); m > 0; m--) s += A[rnd(A.length)]; tricky.push(s); }
       for (const s of tricky) {
-        const p = L.highlight(s);
+        const p = S.highlight(s);
         if (p.map(x => x[1]).join('') !== s) { bad.push('texts of ' + JSON.stringify(s)); continue; }
         if (p.some((x, k) => !x[1] || (k && x[0] === p[k - 1][0]))) bad.push('pieces of ' + JSON.stringify(s));
         if (s.includes('#;')) continue;
         const want = [], got = [];
-        L.scan(s, (kind, i) => { if (kind === 'open' || kind === 'close') want.push(i); });
+        S.scan(s, (kind, i) => { if (kind === 'open' || kind === 'close') want.push(i); });
         let at = 0;
         for (const [k, t] of p) {
           if (k === 'paren') for (let j = 0; j < t.length; j++) if ('()[]{}'.includes(t[j])) got.push(at + j);
@@ -1691,40 +1691,42 @@ async function runBrowser(name) {
         prefixes: "',@`".repeat(125000), atoms: 'a'.repeat(500000),
       })) {
         const t = performance.now();
-        L.highlight(s);
+        S.highlight(s);
         const ms = performance.now() - t;
         if (ms > 1000) slow.push(k + ': ' + Math.round(ms) + ' ms');
       }
       // as DOM, and line by line
-      const d = L.highlightDom('(a "b\nc")\n(d)', document);
+      const d = L.highlightDom(document, S.highlight('(a "b\nc")\n(d)'));
       const dom = { text: d.textContent, kids: [...d.childNodes].map(e => e.className || '#text') };
-      const lines = JSON.stringify(L.highlightLines(L.highlight('(a "b\nc")\n\n')));
-      // fenced code: Scheme (or no language) is colored, now or (lazy) by colorCode
-      const src = '```\n(if a)\n```\n\n```scheme\n"s"\n```\n\n```python\nif a: "s"\n```';
+      const lines = JSON.stringify(L.highlightLines('(a "b\nc")\n\n', S.highlight));
+      // fenced code of the page's languages: Scheme (or no language) and
+      // JavaScript are colored, now or (lazy) by colorCode
+      const langs = [S, window.ChickenLangJs], syn = s => (langs.find(l => l.syn === s) || {}).highlight;
+      const src = '```\n(if a)\n```\n\n```scheme\n"s"\n```\n\n```python\nif a: "s"\n```\n\n```js\nf()\n```';
       const codes = md => [...md.querySelectorAll('pre code')].map(c => c.querySelectorAll('span').length + ':' + c.textContent);
-      const pres = codes(L.renderMarkdown(src, document, 't-'));
-      const lazy = L.renderMarkdown(src, document, 't-', null, true), div = document.createElement('div');
+      const pres = codes(L.renderMarkdown(src, document, 't-', { langs }));
+      const lazy = L.renderMarkdown(src, document, 't-', { langs, lazy: true }), div = document.createElement('div');
       div.appendChild(lazy);
       const before = codes(div);
-      L.colorCode(div, document);
+      const left = L.colorCode(div, syn);
       const after = codes(div);
       // at most 32 KB of code is colored per call
       const big = '```\n' + '(a)\n'.repeat(5000) + '```\n\n```\n' + '(b)\n'.repeat(5000) + '```';
-      const capped = [...L.renderMarkdown(big, document, 't-').querySelectorAll('pre code')].map(c => c.childElementCount > 0);
+      const capped = [...L.renderMarkdown(big, document, 't-', { langs }).querySelectorAll('pre code')].map(c => c.childElementCount > 0);
       // what CHICKEN's reader takes for a whole, or not
       const bal = ['#;(a\n b) (c)', '(a#;(b\n)', '(f x#;c (\n)', '#! /usr/bin/csi -s (\n(x)', '{a [b]}', '(a {b) }', '(a]',
-                   '(a#|b c|#)'].map(s => s + ' ' + L.balance(s).ok);
-      return { bad, slow, dom, lines, pres, before, after, capped, bal };
+                   '(a#|b c|#)'].map(s => s + ' ' + S.balance(s).ok);
+      return { bad, slow, dom, lines, pres, before, after, left: L.HIGHLIGHT_MAX - left, capped, bal };
     });
     assert(!r.bad.length, r.bad.join('\n'));
     assert(!r.slow.length, 'slow: ' + r.slow.join('; '));
     assert(r.dom.text === '(a "b\nc")\n(d)' &&
            r.dom.kids.join() === 'syn-paren,#text,syn-string,syn-paren,#text,syn-paren,#text,syn-paren', 'highlightDom ' + JSON.stringify(r.dom));
     assert(r.lines === '[[["paren","("],["","a "],["string","\\"b"]],[["string","c\\""],["paren",")"]],[],[]]', 'lines ' + r.lines);
-    const fenced = ['3:(if a)', '1:"s"', '0:if a: "s"'];
+    const fenced = ['3:(if a)', '1:"s"', '0:if a: "s"', '1:f()'];
     assert(JSON.stringify(r.pres) === JSON.stringify(fenced) && JSON.stringify(r.after) === JSON.stringify(fenced) &&
-           JSON.stringify(r.before) === JSON.stringify(['0:(if a)', '0:"s"', '0:if a: "s"']),
-           'fenced code ' + JSON.stringify([r.pres, r.before, r.after]));
+           JSON.stringify(r.before) === JSON.stringify(['0:(if a)', '0:"s"', '0:if a: "s"', '0:f()']) && r.left === 12,
+           'fenced code ' + JSON.stringify([r.pres, r.before, r.after, r.left]));
     assert(JSON.stringify(r.capped) === '[true,false]', 'fenced code budget ' + JSON.stringify(r.capped));
     assert(r.bal.join() === ['#;(a\n b) (c) true', '(a#;(b\n) true', '(f x#;c (\n) true', '#! /usr/bin/csi -s (\n(x) true',
                              '{a [b]} true', '(a {b) } false', '(a] false', '(a#|b c|#) true'].join(), 'balance ' + r.bal.join(' / '));
@@ -2036,9 +2038,9 @@ async function runBrowser(name) {
       assert(JSON.stringify(after) === JSON.stringify(before), ext + ' round trip:\n' + JSON.stringify(before) + '\n' + JSON.stringify(after));
     }
     const r = await page.evaluate(() => {
-      const L = window.ChickenNotebookLib;
-      const split = L.splitPercent('(define a 1)\n\n(define (f)\n\n  "x\n\ny")\n\n; c\n(f)\r\n');
-      const crlf = L.splitPercent(';; %%\r\n(+ 1 2)\r\n;; %% [markdown]\r\n;; # T\r\n');
+      const L = window.ChickenNotebookLib, S = window.ChickenLangScheme;
+      const split = S.splitPercent('(define a 1)\n\n(define (f)\n\n  "x\n\ny")\n\n; c\n(f)\r\n');
+      const crlf = S.splitPercent(';; %%\r\n(+ 1 2)\r\n;; %% [markdown]\r\n;; # T\r\n');
       const j = L.fromJson(JSON.stringify({ format: 'chicken-notebook', version: 1, meta: {}, cells: [
         { id: 'd1', type: 'code', source: '1', outputs: [{ k: 'value', text: '1' }, { k: 'evil', text: 'x' },
                                                           { k: 'display', mime: 'text/javascript', data: 'x' }] },
@@ -2046,7 +2048,7 @@ async function runBrowser(name) {
         { type: 'shell', source: 'rm' }, { id: 'ok', type: 'markdown', source: 7 }] }));
       // lines that would read as markers survive the round trip
       const marks = [{ type: 'markdown', source: '```mermaid\n%% a\n```' }, { type: 'code', source: '1\n;;%% b\n;; \\%% c\n2' }];
-      const back = L.splitPercent(L.toPercent({ title: 't', cells: marks })).cells;
+      const back = S.splitPercent(S.toPercent({ title: 't', cells: marks })).cells;
       return { split: split.cells.map(c => c.source), crlf: crlf.cells.map(c => c.type + ':' + c.source),
                marks: JSON.stringify(back.map(c => [c.type, c.source])) === JSON.stringify(marks.map(c => [c.type, c.source])),
                ids: j.cells.map(c => c.id), outs: j.cells[0].outputs.length, count: 'count' in j.cells[1], n: j.cells.length };

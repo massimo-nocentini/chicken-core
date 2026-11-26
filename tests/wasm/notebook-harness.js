@@ -26,10 +26,11 @@
 // usage: node [v8 flags] notebook-harness.js WEB_DIR [--eggs] [--arch=A] [--package=DIR]
 //
 // WEB_DIR is a built web directory (build-wasm/web).  Part L tests the
-// pure functions of the page's libraries (js-lexer.js, notebook-lib.js's
-// JavaScript cells, heading ids and markup sanitizer: tidyHtml,
-// dropHandlers, and sanitizeMarkup on a stand-in DOM) and the constants
-// of states.js.  Part K drives the
+// pure functions of the page's libraries (js-lexer.js, the languages of
+// the cells in lang-scheme.js and lang-js.js, the .scm file of
+// percent-format.js, notebook-lib.js's JavaScript cells, Markdown and
+// markup sanitizer: tidyHtml, dropHandlers, and sanitizeMarkup on a
+// stand-in DOM) and the constants of states.js.  Part K drives the
 // kernel ("csi -n -e (##webnb#kernel)") through repl-driver.js: it posts
 // requests with post() and reads the events on fd 3.  Part C drives the
 // page's client, nb-kernel.js, against the real WEB_DIR/repl-worker.js
@@ -77,6 +78,9 @@ const Driver = require(path.join(srcWeb, 'repl-driver.js'));
 const Kernel = require(path.join(srcWeb, 'nb-kernel.js'));
 const Lexer = require(path.join(srcWeb, 'js-lexer.js'));
 const NbLib = require(path.join(srcWeb, 'notebook-lib.js'));
+const Percent = require(path.join(srcWeb, 'percent-format.js'));
+const LangScheme = require(path.join(srcWeb, 'lang-scheme.js'));
+const LangJs = require(path.join(srcWeb, 'lang-js.js'));
 const States = require(path.join(srcWeb, 'states.js'));
 const { BUSY, WAITING, SLEEPING, IDLE, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } = States;
 const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(webDir, sub, 'chicken-repl.wasm')));
@@ -329,29 +333,77 @@ async function partL() {
 
   await check('L-NB2 .scm: a JavaScript cell is a ;; %% [javascript] block of commented lines', async () => {
     const src = 'const a = 1\n\n;; %% not a marker\n%% nor this\n`t`';
-    const text = NbLib.toPercent(nbOf([{ type: 'code', lang: 'js', source: src }, { type: 'code', source: '(f)' }]));
+    const text = LangScheme.toPercent(nbOf([{ type: 'code', lang: 'js', source: src }, { type: 'code', source: '(f)' }]));
     eq(text.split('\n').slice(3, 12),
        [';; %% [javascript]', ';; const a = 1', ';;', ';; ;; %% not a marker', ';; \\%% nor this', ';; `t`', '', ';; %%', '(f)'], 'written');
-    const back = NbLib.splitPercent(text).cells;
+    const back = LangScheme.splitPercent(text).cells;
     eq(back.map(c => [c.type, c.lang, c.source]), [['code', 'js', src], ['code', undefined, '(f)']], 'read back');
-    eq(NbLib.splitPercent(';; %% [JavaScript]\n;; 1 + 1\n').cells.map(c => [c.lang, c.source]), [['js', '1 + 1']], 'any case');
+    eq(LangScheme.splitPercent(';; %% [JavaScript]\n;; 1 + 1\n').cells.map(c => [c.lang, c.source]), [['js', '1 + 1']], 'any case');
   });
 
-  await check('L-NB3 highlightDom colors JavaScript for lang js', async () => {
+  await check('L-NB3 the languages: highlightDom shows their pieces; balance and balanceText', async () => {
     const node = (props) => Object.assign({ children: [], appendChild(c) { this.children.push(c); return c; } }, props);
     const doc = { createDocumentFragment: () => node({}), createElement: tag => node({ tag }),
                   createTextNode: text => ({ text }) };
     const flat = f => f.children.map(c => (c.tag ? [c.className, c.textContent] : ['', c.text]));
-    eq(flat(NbLib.highlightDom('const s = "x"', doc, 'js')),
+    eq(flat(NbLib.highlightDom(doc, LangJs.highlight('const s = "x"'))),
        [['syn-special', 'const'], ['', ' s = '], ['syn-string', '"x"']], 'JavaScript');
-    eq(flat(NbLib.highlightDom('(define s "x")', doc)).filter(p => p[0]).map(p => p[0]),
-       ['syn-paren', 'syn-special', 'syn-string', 'syn-paren'], 'Scheme without lang');
-    eq(NbLib.balanceJs('f({').depth, 2, 'balanceJs');
+    eq(flat(NbLib.highlightDom(doc, LangScheme.highlight('(define s "x")'))).filter(p => p[0]).map(p => p[0]),
+       ['syn-paren', 'syn-special', 'syn-string', 'syn-paren'], 'Scheme');
+    eq(NbLib.highlightLines('(a "b\nc")', LangScheme.highlight), NbLib.highlightLines(LangScheme.highlight('(a "b\nc")')),
+       'highlightLines of a text or of its pieces');
+    eq(LangJs.balance('f({').depth, 2, 'JavaScript balance');
+    eq(['(a', '(a))', '(a]', '"a', '(a)'].map(LangScheme.balanceText), ['1 unclosed (', '1 extra )', '1 mismatched bracket',
+                                                                       'unclosed string or comment', ''], 'Scheme balanceText');
+    eq(['f({', 'f())]', 'f(]', '`a', 'f()'].map(LangJs.balanceText),
+       ['2 unclosed brackets', '2 extra closing brackets', '1 mismatched bracket', 'unclosed string, template or comment', ''],
+       'JavaScript balanceText');
+    for (const l of [LangScheme, LangJs])
+      eq(['id', 'label', 'short', 'fence', 'syn', 'highlight', 'balance', 'balanceText', 'quotes'].map(k => typeof l[k]),
+         ['string', 'string', 'string', 'object', 'string', 'function', 'function', 'function', 'boolean'], 'the shape of ' + l.id);
+    eq([LangScheme.quotes, LangJs.quotes], [true, false], 'curly quotes straightened in Scheme only');
+    eq([LangScheme.fileFormat.ext, LangScheme.splitPercent, LangScheme.toPercent],
+       ['.scm', LangScheme.fileFormat.fromText, LangScheme.fileFormat.toText], 'the .scm file');
+    // the page loads each before what needs it, and all before notebook.js
+    const at = f => pageHtml.indexOf('<script src="' + f + '?');
+    const order = ['js-lexer.js', 'notebook-lib.js', 'percent-format.js', 'lang-scheme.js', 'lang-js.js', 'notebook.js'];
+    assert(order.every((f, k) => at(f) >= 0 && (!k || at(order[k - 1]) < at(f))) && at('js-lexer.js') < at('lang-js.js'),
+           'index.html loads ' + order.join(', ') + ' in this order');
+  });
+
+  // (lua's fixes, as its notebook-lib.js has them)
+  await check('L-NB4 .scm: a header keeps the comments with it; a line break in the title does not end its line', async () => {
+    const read = text => { const r = LangScheme.splitPercent(text); return [r.title, r.cells.map(c => [c.type, c.source])]; };
+    // without markers, the first form is the header: its other comment lines are a cell
+    eq(read(';; -*- mode: scheme -*-\n;; CHICKEN notebook: T\n;; by me\n;;\n;; (and you)\n\n(f)'),
+       ['T', [['code', ';; by me\n;;\n;; (and you)'], ['code', '(f)']]], 'comments with the header');
+    eq(read(';; -*- mode: scheme; coding: utf-8 -*-\n;; CHICKEN notebook: T\n\n(f)'), ['T', [['code', '(f)']]], 'the header alone');
+    eq(read(';; a file\n;; of mine\n\n(f)'), ['', [['code', ';; a file\n;; of mine'], ['code', '(f)']]], 'no title: no header');
+    eq(read(';; CHICKEN notebook: T\n(g)\n\n(f)'), ['', [['code', ';; CHICKEN notebook: T\n(g)'], ['code', '(f)']]],
+       'a title in a form of code is code');
+    eq(read(';; -*- mode: scheme -*-\n;; CHICKEN notebook: T\n;; mine\n\n;; %%\n(f)'), ['T', [['code', ';; mine'], ['code', '(f)']]],
+       'with markers, as before');
+    // a CR in the title (from a .json import) is a space: the title line
+    // stays one, and its rest is no cell
+    for (const t of ['a\rb', 'a\r\nb', 'a\n\nb', 'a\r\rb'])
+      eq(read(LangScheme.toPercent(Object.assign(nbOf([{ type: 'code', source: '(f)' }]), { title: t }))),
+         ['a b', [['code', '(f)']]], 'title ' + J(t));
+    // what percent-format.js knows of a language is what it is given: Lua's file
+    const Lua = Percent.create({ ext: '.lua', lineComment: '--', productName: 'Lua', mode: 'lua', splitChunks: t => t.split(/\n\n+/),
+                                 note: 'Exported from the Lua notebook.' });
+    const lua = Lua.toText({ title: 'L\r1', cells: [{ type: 'code', source: 'f()' }, { type: 'markdown', source: '%% x' }] });
+    eq(lua.split('\n'), ['-- -*- mode: lua -*-', '-- Lua notebook: L 1', '-- Exported from the Lua notebook.', '',
+                         '-- %%', 'f()', '', '-- %% [markdown]', '-- \\%% x', ''], 'a Lua file');
+    const back = Lua.fromText(lua);
+    eq([back.title, back.cells.map(c => [c.type, c.source]), back.warnings], ['L 1', [['code', 'f()'], ['markdown', '%% x']], []],
+       'read back');
+    eq(Lua.fromText('-- Lua notebook: M\n-- Exported from the Lua notebook.\n-- mine\n\nf()').cells.map(c => c.source),
+       ['-- mine', 'f()'], 'its header without markers');
   });
 
   await check('L-MD1 renderMarkdown: heading ids id, id-2, id-3, ... found in time linear in the headings', async () => {
     const D = standInDom();
-    const ids = (src, taken) => NbLib.renderMarkdown(src, D.doc, 'p-', taken, true).querySelectorAll('*')
+    const ids = (src, taken) => NbLib.renderMarkdown(src, D.doc, 'p-', { ids: taken, lazy: true }).querySelectorAll('*')
       .filter(e => /^h[1-6]$/.test(e.localName)).map(h => h.id);
     eq(ids('# x\n# x\n## x\n# y'), ['p-x', 'p-x-2', 'p-x-3', 'p-y'], 'in one source');
     const taken = new Set(['p-x-2']);
@@ -361,8 +413,40 @@ async function partL() {
     // text are not tried again (they were 4.5 million for 3000)
     class Probed extends Set { has(x) { this.probes = (this.probes || 0) + 1; return super.has(x); } }
     const many = new Probed();
-    NbLib.renderMarkdown('# x\n'.repeat(3000), D.doc, 'p-', many, true);
+    NbLib.renderMarkdown('# x\n'.repeat(3000), D.doc, 'p-', { ids: many, lazy: true });
     assert(many.size === 3000 && many.has('p-x-3000') && many.probes < 3 * 3000, 'probes for 3000 "# x": ' + many.probes);
+    // a Set alone is the ids
+    const set = new Set(['p-y']);
+    NbLib.renderMarkdown('# y', D.doc, 'p-', set);
+    eq([...set], ['p-y', 'p-y-2'], 'the ids as a Set');
+  });
+
+  await check('L-MD2 renderMarkdown marks the code blocks of the languages given; colorCode colors them, within a budget', async () => {
+    const D = standInDom();
+    const LANGS = [LangScheme, LangJs];
+    const src = '```\n(a)\n```\n\n```Scheme\n"s"\n```\n\n```js\nf()\n```\n\n```python\nx\n```\n\n    (indented)';
+    // [data-syn, the spans of its colors, the text] of each block
+    const blocks = f => f.querySelectorAll('code').map(c => [c.getAttribute('data-syn'), c.children.length, c.textContent]);
+    const lazy = NbLib.renderMarkdown(src, D.doc, 't-', { langs: LANGS, lazy: true });
+    eq(blocks(lazy), [['', 0, '(a)'], ['', 0, '"s"'], ['js', 0, 'f()'], [null, 0, 'x'], [null, 0, '(indented)']], 'marked, lazy');
+    const syn = s => (LANGS.find(l => l.syn === s) || {}).highlight;
+    eq(NbLib.colorCode(lazy, syn), NbLib.HIGHLIGHT_MAX - 9, 'colorCode answers the budget left');
+    eq(blocks(lazy), [[null, 2, '(a)'], [null, 1, '"s"'], [null, 1, 'f()'], [null, 0, 'x'], [null, 0, '(indented)']], 'colored');
+    eq(blocks(NbLib.renderMarkdown(src, D.doc, 't-', { langs: LANGS })), blocks(lazy), 'colored at once without lazy');
+    eq(blocks(NbLib.renderMarkdown(src, D.doc, 't-')), [[null, 0, '(a)'], [null, 0, '"s"'], [null, 0, 'f()'], [null, 0, 'x'],
+                                                        [null, 0, '(indented)']], 'no langs: nothing marked');
+    // the first fence that takes a block marks it; a syn without a
+    // highlighter, or a block larger than the budget, stays plain
+    const both = [{ fence: /^js$/, syn: 'a', highlight: () => [['number', 'A']] }, { fence: /^(js)?$/, syn: 'b' }];
+    const f = NbLib.renderMarkdown('```js\nf()\n```\n\n```\ng()\n```', D.doc, 't-', { langs: both, lazy: true });
+    eq(blocks(f), [['a', 0, 'f()'], ['b', 0, 'g()']], 'the first fence');
+    eq(NbLib.colorCode(f, s => (both.find(l => l.syn === s) || {}).highlight, 5), 2, 'a budget of 5');
+    eq(blocks(f), [[null, 1, 'A'], [null, 0, 'g()']], 'no highlighter: plain');
+    const g = NbLib.renderMarkdown('```\n(abc)\n```\n\n```\n(d)\n```', D.doc, 't-', { langs: LANGS, lazy: true });
+    eq([NbLib.colorCode(g, syn, 4), blocks(g)], [1, [[null, 0, '(abc)'], [null, 2, '(d)']]], 'a block over the budget');
+    // one language as {fence, highlight} (pharo's notebook-lib.js), of syn ''
+    eq(blocks(NbLib.renderMarkdown('```st\nx\n```', D.doc, 't-', { fence: /^st$/, highlight: () => [['special', 'x']] })),
+       [[null, 1, 'x']], '{fence, highlight}');
   });
 
   // what the parser reads of an html output: tidyHtml writes every element
@@ -518,6 +602,7 @@ function standInDom() {
       return c;
     }
     remove() { const p = this.parentNode; if (p) { p.childNodes.splice(p.childNodes.indexOf(this), 1); this.parentNode = null; } }
+    replaceChildren(...ns) { for (const c of [...this.childNodes]) c.remove(); for (const c of ns) this.appendChild(c); }
     get attributes() {
       return this.attrs.map(([n, value]) => ({ name: n, localName: n.slice(n.indexOf(':') + 1), value,
                                                namespaceURI: /^xlink:/.test(n) ? XLINK_NS : null }));
@@ -536,7 +621,8 @@ function standInDom() {
     set textContent(t) { this.childNodes = []; this.appendChild(this.ownerDocument.createTextNode(t)); }
     querySelectorAll(sel) {
       const ok = { '*': () => true, use: e => e.localName === 'use', '[id]': e => e.hasAttribute('id'),
-                   'a[href^="#"]': e => e.localName === 'a' && /^#/.test(e.getAttribute('href') || '') }[sel];
+                   'a[href^="#"]': e => e.localName === 'a' && /^#/.test(e.getAttribute('href') || ''),
+                   code: e => e.localName === 'code', 'code[data-syn]': e => e.localName === 'code' && e.hasAttribute('data-syn') }[sel];
       if (!ok) throw new Error('the stand-in DOM has no selector ' + sel);
       const r = [];
       (function walk(n) { for (const c of n.children) { if (ok(c)) r.push(c); walk(c); } })(this);

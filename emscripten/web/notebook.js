@@ -30,8 +30,11 @@
  *
  * - repl.js provides window.ChickenPage (settings, storage, the compiled
  *   .wasm, uploads); notebook-lib.js the markdown renderer, the markup
- *   sanitizer and the file formats; nb-kernel.js the kernel client;
- *   states.js the most of a display's data shown (DISPLAY_MAX).
+ *   sanitizer and the .json format; lang-scheme.js and lang-js.js the
+ *   languages of the cells (LANGS: their colors, brackets and names),
+ *   Scheme's with the .scm format (percent-format.js); nb-kernel.js the
+ *   kernel client; states.js the most of a display's data shown
+ *   (DISPLAY_MAX).
  * - The kernel starts on the first visit to the tab (or the first run).
  * - Kernel output is queued per cell and rendered once per animation
  *   frame; while a cell runs, its outputs keep their first and last 512
@@ -40,7 +43,7 @@
  *   as a value is (text, a rich output, or a stream in turn), keeping
  *   the first and last 1000 elements of each stream and 20000 in all;
  *   while it runs, it can be paused, stepped and resumed.
- * - Code cells are colored by notebook-lib.js's highlighter, in an
+ * - Code cells are colored by their language's highlighter, in an
  *   overlay behind each editor, painted as cells come into view.
  * - A code cell's language is Scheme or JavaScript (lang 'js', the key l
  *   or its badge); a JavaScript cell runs in the kernel's worker
@@ -68,6 +71,11 @@
   const P = window.ChickenPage, L = window.ChickenNotebookLib, K = window.ChickenNotebookKernel;
   const SS = window.ChickenSessionStore || null;
   const States = window.ChickenWebStates || {};
+  // the languages of the code cells, by lang (the first is that of a
+  // cell without one), which are those of the Markdown code blocks too;
+  // the .scm file is the first's
+  const LANGS = [window.ChickenLangScheme, window.ChickenLangJs];
+  const FORMAT = LANGS[0] && LANGS[0].fileFormat;
 
   const STREAM_HEAD = 512 * 1024, STREAM_TAIL = 512 * 1024, OUT_HEAD = 500, OUT_TAIL = 500;
   const VALUE_MAX = 64 * 1024, VALUE_LINES = 30;
@@ -92,7 +100,10 @@
     statusEl.dataset.state = 'error';
     statusText.textContent = 'unavailable';
   }
-  if (!P || !L || !DISPLAY_MAX) { fail('The notebook could not start: a page script did not load. Reload the page.'); return; }
+  if (!P || !L || !DISPLAY_MAX || !LANGS.every(Boolean) || !FORMAT) {
+    fail('The notebook could not start: a page script did not load. Reload the page.');
+    return;
+  }
 
   // ---- small DOM helpers
 
@@ -156,10 +167,15 @@
 
   const byId = id => nb.cells.find(c => c.id === id);
   const indexOf = cell => nb.cells.indexOf(cell);
+  const langOf = cell => LANGS.find(l => l.id === cell.lang) || LANGS[0];
+  // the language l (or the badge) switches a cell to
+  const nextLang = cell => LANGS[(LANGS.indexOf(langOf(cell)) + 1) % LANGS.length];
+  // the highlighter of the code blocks of Markdown marked data-syn SYN
+  const synHighlight = syn => (LANGS.find(l => l.syn === syn) || {}).highlight;
 
   // (lang matters for code cells only; a cell made text keeps it)
   function newCell(type, source, lang) {
-    return { id: L.newId(), type, lang: lang === 'js' ? 'js' : 'scheme', source: source || '', count: null, outputs: [],
+    return { id: L.newId(), type, lang: LANGS.some(l => l.id === lang) ? lang : LANGS[0].id, source: source || '', count: null, outputs: [],
              status: 'idle', stale: false, ranSource: null, ranLang: null, editing: type === 'markdown' && !source,
              collapsed: false, sources: [], rt: null, callbacks: 0 };
   }
@@ -679,7 +695,7 @@
       case 'text/plain': div.appendChild(h('pre', { text: data })); break;
       case 'text/html': div.appendChild(L.sanitizeMarkup(data, 'html', prefix)); break;
       case 'image/svg+xml': div.appendChild(L.sanitizeMarkup(data, 'svg', prefix)); break;
-      case 'text/markdown': div.appendChild(L.renderMarkdown(data, document, prefix)); break;
+      case 'text/markdown': div.appendChild(L.renderMarkdown(data, document, prefix, { langs: LANGS })); break;
       case 'image/png': case 'image/jpeg': case 'image/gif': case 'image/webp': {
         const b64 = data.replace(/\s+/g, '');
         if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) throw new Error('the image data is not base64');
@@ -985,7 +1001,7 @@
     if (nearby) nearby.observe(li);
 
     run.addEventListener('click', () => { select(cell.id); runOne(cell, cell.type === 'markdown' ? 'cell' : null); });
-    lang.addEventListener('click', () => setLang(cell, cell.lang === 'js' ? 'scheme' : 'js'));
+    lang.addEventListener('click', () => setLang(cell, nextLang(cell).id));
     up.addEventListener('click', () => moveCell(cell, -1, 'button'));
     down.addEventListener('click', () => moveCell(cell, 1, 'button'));
     kind.addEventListener('click', () => setType(cell, cell.type === 'code' ? 'markdown' : 'code'));
@@ -1014,7 +1030,7 @@
     const v = views.get(cell.id);
     if (!v) return;
     releaseMdIds(cell);
-    const frag = L.renderMarkdown(cell.source, document, 'nb-h-', mdIds, true);
+    const frag = L.renderMarkdown(cell.source, document, 'nb-h-', { ids: mdIds, langs: LANGS, lazy: true });
     mdIdsOf.set(cell.id, Array.from(frag.querySelectorAll('[id]'), el => el.id));
     v.md.replaceChildren(frag);
     v.md.classList.toggle('empty', !cell.source.trim());
@@ -1030,7 +1046,7 @@
   function chrome(cell) {
     const v = views.get(cell.id);
     if (!v) return;
-    const n = indexOf(cell) + 1, code = cell.type === 'code', js = cell.lang === 'js';
+    const n = indexOf(cell) + 1, code = cell.type === 'code', lang = langOf(cell);
     const li = v.li;
     li.dataset.type = cell.type;
     li.dataset.lang = cell.lang;
@@ -1047,7 +1063,7 @@
       : cell.count != null ? '[' + cell.count + ']' : '[ ]';
     if (v.count.textContent !== c) v.count.textContent = c;
     let label = (code ? 'Code' : 'Text') + ' cell ' + n;
-    if (code && js) label += ', JavaScript';
+    if (code && lang !== LANGS[0]) label += ', ' + lang.label;
     if (code && cell.count != null) label += ', run [' + cell.count + ']';
     const w = code && STATUS_WORDS[cell.status];
     if (w) label += ', ' + w;
@@ -1056,11 +1072,10 @@
     li.setAttribute('aria-label', label);
     v.run.setAttribute('aria-label', (code ? 'Run cell ' : 'Render cell ') + n);
     v.run.title = code ? 'Run (Shift+Enter)' : 'Render (Shift+Enter)';
-    v.src.setAttribute('aria-label', code ? 'Cell ' + n + ' source (' + (js ? 'JavaScript' : 'Scheme') + ')' : 'Cell ' + n + ' text (Markdown)');
-    v.src.placeholder = code ? (js ? 'JavaScript code' : 'Scheme code') : 'Markdown text';
-    const lt = js ? 'JS' : 'Scheme';
-    if (v.lang.textContent !== lt) v.lang.textContent = lt;
-    v.lang.setAttribute('aria-label', 'Cell ' + n + ' is ' + (js ? 'JavaScript: switch to Scheme' : 'Scheme: switch to JavaScript') + ' (l)');
+    v.src.setAttribute('aria-label', code ? 'Cell ' + n + ' source (' + lang.label + ')' : 'Cell ' + n + ' text (Markdown)');
+    v.src.placeholder = code ? lang.label + ' code' : 'Markdown text';
+    if (v.lang.textContent !== lang.short) v.lang.textContent = lang.short;
+    v.lang.setAttribute('aria-label', 'Cell ' + n + ' is ' + lang.label + ': switch to ' + nextLang(cell).label + ' (l)');
     v.lang.title = 'Language (l)';
     v.lang.hidden = !code;
     v.out.setAttribute('aria-label', 'Output of cell ' + n);
@@ -1119,14 +1134,7 @@
     const v = views.get(cell.id);
     if (!v) return;
     if (cell.type !== 'code') { v.bal.hidden = true; return; }
-    const js = cell.lang === 'js', b = js ? L.balanceJs(cell.source) : L.balance(cell.source);
-    const brackets = n => (n > 1 ? ' brackets' : ' bracket');
-    let t = '';
-    if (b.open) t = js ? 'unclosed string, template or comment' : 'unclosed string or comment';
-    else if (b.stray) t = js ? b.stray + ' extra closing' + brackets(b.stray) : b.stray + ' extra )';
-    else if (b.mismatch) t = b.mismatch + ' mismatched' + brackets(b.mismatch);
-    else if (b.depth) t = js ? b.depth + ' unclosed' + brackets(b.depth) : b.depth + ' unclosed (';
-    v.bal.textContent = t;
+    const t = v.bal.textContent = langOf(cell).balanceText(cell.source);
     v.bal.hidden = !t;
   }
 
@@ -1165,12 +1173,12 @@
     if (!v) return;
     if (nearby && !v.near && !now) { v.dirty = true; return; }
     v.dirty = false;
-    if (v.mdSyn) { v.mdSyn = false; L.colorCode(v.md, document); }
+    if (v.mdSyn) { v.mdSyn = false; L.colorCode(v.md, synHighlight); }
     // the editor's text: its line breaks are \n whatever the source had
     const text = v.src.value, syn = cell.type === 'code' && text.length <= SYN_MAX;
     v.editor.classList.toggle('syn', syn);
     if (syn) {
-      const lines = L.highlightLines(cell.lang === 'js' ? L.highlightJs(text) : L.highlight(text));
+      const lines = L.highlightLines(text, langOf(cell).highlight);
       if (v.mark > lines.length) v.mark = 0;
       const keys = lines.map((l, k) => (k + 1 === v.mark ? '!' : '') + l.map(p => p[0] + '\u0001' + p[1]).join('\u0002'));
       const old = v.keys || [];
@@ -1336,7 +1344,7 @@
     paint(cell, true);
     updateBalance(cell);
     chrome(cell);
-    announce('Cell ' + n + ' is now ' + (lang === 'js' ? 'JavaScript' : 'Scheme'));
+    announce('Cell ' + n + ' is now ' + langOf(cell).label);
     scheduleSave();
   }
 
@@ -1399,9 +1407,10 @@
 
   // ---- running
 
-  // (JavaScript's quotes are its own: a ’ in a string stays one)
+  // (not in a language whose quotes are its own: a ’ in a JavaScript
+  // string stays one)
   function prepSource(cell) {
-    if (P.settings.quotes && cell.lang !== 'js') {
+    if (P.settings.quotes && langOf(cell).quotes) {
       const s = P.straightenQuotes(cell.source);
       if (s !== cell.source) {
         cell.source = s;
@@ -1528,7 +1537,7 @@
       const ls = v.lastIndexOf('\n', a - 1) + 1;
       const line = v.slice(ls, a);
       const indent = /^[ \t]*/.exec(line)[0];
-      const open = cell.lang === 'js' ? L.balanceJs(line).depth > 0 : L.balance(line).depth > 0;
+      const open = langOf(cell).balance(line).depth > 0;
       insertText(ta, '\n' + indent + (open ? '  ' : ''));
       return;
     }
@@ -1601,7 +1610,7 @@
     case 'z': undoDelete(); break;
     case 'm': setType(cell, 'markdown'); break;
     case 'y': setType(cell, 'code'); break;
-    case 'l': setLang(cell, cell.lang === 'js' ? 'scheme' : 'js'); break;
+    case 'l': setLang(cell, nextLang(cell).id); break;
     case 'o': toggleOutput(cell); break;
     case 'i': if (twice) stop(); break;
     case '0':
@@ -1856,7 +1865,7 @@
     let res;
     try {
       const text = await f.text();
-      res = /\.json$/i.test(f.name) || /^\s*\{/.test(text) ? L.fromJson(text) : L.splitPercent(text);
+      res = /\.json$/i.test(f.name) || /^\s*\{/.test(text) ? L.fromJson(text) : FORMAT.fromText(text);
       if (res.cells.length > L.LIMITS.cells) throw new Error('more than ' + L.LIMITS.cells + ' cells');
     } catch (err) {
       showNotice('import', 'Could not import ' + f.name + ': ' + ((err && err.message) || err));
@@ -2011,11 +2020,11 @@
     return true;
   }
   function exportScm() {
-    const s = L.toPercent(snapshot(false));
-    download(fileName('.scm'), s, 'text/plain');
+    const s = FORMAT.toText(snapshot(false));
+    download(fileName(FORMAT.ext), s, 'text/plain');
     const big = utf8Bytes(s) > L.LIMITS.file;   // else: the cells Import finds in it
     exportRefused(big && 'This notebook is larger than 5 MB: Import cannot read the file back.',
-                  big ? 0 : L.splitPercent(s).cells.length);
+                  big ? 0 : FORMAT.fromText(s).cells.length);
   }
   function exportJson() {
     let s, cap, fits = false, cut = false;
@@ -2203,10 +2212,12 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
       const v = views.get(cell.id);
       if (!v) continue;
       // cells are not <li>: the markup of an output cannot close one
-      const div = h('div', { class: 'nb-cell', 'data-type': cell.type, 'data-lang': cell.type === 'code' && cell.lang === 'js' ? 'js' : null });
+      const lang = langOf(cell), own = cell.type === 'code' && lang !== LANGS[0];
+      const div = h('div', { class: 'nb-cell', 'data-type': cell.type, 'data-lang': own ? lang.id : null });
       if (cell.type === 'markdown') {
         if (!cell.source.trim()) continue;
-        const md = h('div', { class: 'nb-md' }, L.renderMarkdown(cell.source, document, 'nb-h-', ids, !colors(cell.source)));
+        const md = h('div', { class: 'nb-md' }, L.renderMarkdown(cell.source, document, 'nb-h-',
+                                                                  { ids, langs: LANGS, lazy: !colors(cell.source) }));
         const hd = !heading && md.querySelector('h1, h2, h3, h4, h5, h6');
         if (hd) heading = hd.textContent.trim();
         div.append(h('div', { class: 'nb-body' }, md));
@@ -2214,9 +2225,9 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
         const out = staticOutputs(cell, v);
         if (!cell.source.trim() && !out) continue;
         for (const k of ['status', 'stale', 'edited']) if (v.li.dataset[k]) div.dataset[k] = v.li.dataset[k];
-        const code = h('code', null, cell.source.length <= SYN_MAX && colors(cell.source) ? L.highlightDom(cell.source, document, cell.lang) : cell.source);
+        const code = h('code', null, cell.source.length <= SYN_MAX && colors(cell.source) ? L.highlightDom(document, lang.highlight(cell.source)) : cell.source);
         div.append(h('div', { class: 'nb-gutter' }, h('span', { class: 'nb-count', text: v.count.textContent }),
-                     cell.lang === 'js' ? h('span', { class: 'nb-lang', text: 'JS' }) : null),
+                     own ? h('span', { class: 'nb-lang', text: lang.short }) : null),
                    h('div', { class: 'nb-body' }, h('pre', { class: 'nb-code' }, code), out));
       }
       list.appendChild(div);

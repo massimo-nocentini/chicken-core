@@ -25,33 +25,38 @@
  */
 
 /* UMD: a CommonJS module in node, the global ChickenNotebookLib in the
- * page.  It uses js-lexer.js (loaded before it) for JavaScript cells and
- * code blocks; the DOM is only touched through the document passed in
- * (renderMarkdown, sanitizeMarkup, rebuildHtml).
+ * page.  No dependencies, and no language: the languages of the cells
+ * are lang-scheme.js and lang-js.js, whose highlighters it is given, and
+ * the .scm file is percent-format.js.  The DOM is only touched through
+ * the document passed in (renderMarkdown, sanitizeMarkup, rebuildHtml,
+ * highlightDom) or the nodes (colorCode).
  *
- *   renderMarkdown(src, doc, idPrefix, ids?, lazy?) -> DocumentFragment
+ *   renderMarkdown(src, doc, idPrefix, opts?) -> DocumentFragment
+ *                                         (opts {ids, langs, lazy}, or ids)
  *   sanitizeMarkup(str, 'html'|'svg', idPrefix, doc?) -> DocumentFragment
  *                                         (throws on markup it refuses)
  *   tidyHtml(str, limits?) -> string      (the markup the parser reads)
  *   dropHandlers(svg) -> string           (without on* attributes)
  *   rebuildHtml(body, idPrefix, budget?, doc?) -> DocumentFragment
  *   MAX_NEST, MAX_WORK                    (what tidyHtml refuses)
- *   splitPercent(text) -> {title, cells}  toPercent(nb) -> string
  *   toJson(nb) -> string                  fromJson(text) -> {title, created,
  *                                           modified, packages, cells, warnings}
  *   limitOutputs(outputs, max) -> outputs (as Import keeps them)
- *   balance(text) -> {depth, ok, stray, mismatch, open}
- *   balanceJs(text) -> the same, of JavaScript
- *   splitForms(text) -> [string]          newId() -> string
- *   highlight(text) -> [[kind, text]]     highlightLines(pieces) -> [[[kind, text]]]
- *   highlightJs(text) -> [[kind, text]]   (of JavaScript)
- *   highlightDom(text, doc, lang?) -> DocumentFragment   (lang 'js': JavaScript)
- *   colorCode(root, doc)                  (the code blocks of a lazy renderMarkdown)
+ *   newId() -> string                     slug(text) -> string
+ *   safeHref(url), safeImageSrc(url) -> the URL to use, or null
+ *   LIMITS                                what Import accepts
+ *   highlightLines(text, highlight) -> [[[kind, text]]], line by line
+ *   highlightDom(doc, pieces) -> DocumentFragment
+ *   colorCode(root, lookup, budget?) -> the budget left
+ *   HIGHLIGHT_MAX                         the code colorCode colors at most
+ *
+ * highlight is a language's (lang-scheme.js): text -> the [kind, text]
+ * pieces whose texts add up to it; lookup(syn) is the highlight of the
+ * code blocks renderMarkdown marked with data-syn SYN.
  *
  * A code cell has a language, lang 'js' for JavaScript (Scheme when it
  * is missing): .json writes it as "lang": "js", in a notebook of format
- * version 2 (version 1 has no JavaScript cell); .scm writes a JavaScript
- * cell as a ";; %% [javascript]" block of ";; " lines, as markdown.
+ * version 2 (version 1 has no JavaScript cell).
  *
  * Untrusted markup is parsed inertly (DOMParser) and rebuilt element by
  * element from an allowlist; nothing is ever serialized back into
@@ -64,9 +69,9 @@
  * only, in time linear in its source. */
 
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./js-lexer.js'));
-  else root.ChickenNotebookLib = factory(root.ChickenJsLexer);
-})(typeof self !== 'undefined' ? self : this, function (Lexer) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.ChickenNotebookLib = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -378,7 +383,9 @@
       /^ {0,3}([-*+]|1[.)])[ \t]+\S/.test(l);
   }
 
-  function blocks(doc, lines, out, prefix, ids, depth, next) {
+  // ctx: {next, langs}: next, base id -> the suffix to try (see the
+  // headings); langs, those of the code blocks (renderMarkdown)
+  function blocks(doc, lines, out, prefix, ids, depth, ctx) {
     let i = 0;
     const n = lines.length;
     while (i < n) {
@@ -397,9 +404,10 @@
         const pre = doc.createElement('pre'), code = doc.createElement('code'), text = body.join('\n');
         if (m[3]) code.setAttribute('data-lang', m[3].slice(0, 32));
         code.textContent = text;
-        // Scheme (or no language) and JavaScript, to be colored by colorCode()
-        if (/^(?:scheme|scm|chicken|lisp)?$/i.test(m[3] || '')) code.setAttribute('data-syn', '');
-        else if (/^(?:js|javascript|mjs)$/i.test(m[3])) code.setAttribute('data-syn', 'js');
+        // the first language whose fence takes it (no language included),
+        // to be colored by colorCode()
+        const lang = ctx.langs.find(x => x.fence.test(m[3] || ''));
+        if (lang) code.setAttribute('data-syn', lang.syn);
         pre.appendChild(code);
         out.appendChild(pre);
         continue;
@@ -413,10 +421,10 @@
         const base = prefix + slug(txt);
         let id = base;
         if (ids.has(id)) {
-          let k = next.get(base) || 2;
+          let k = ctx.next.get(base) || 2;
           while (ids.has(base + '-' + k)) k++;
           id = base + '-' + k;
-          next.set(base, k + 1);
+          ctx.next.set(base, k + 1);
         }
         ids.add(id);
         h.id = id;
@@ -433,7 +441,7 @@
           i++;
         }
         const bq = doc.createElement('blockquote');
-        if (depth < 16) blocks(doc, body, bq, prefix, ids, depth + 1, next);
+        if (depth < 16) blocks(doc, body, bq, prefix, ids, depth + 1, ctx);
         out.appendChild(bq);
         continue;
       }
@@ -468,7 +476,7 @@
           if (depth < 16) {
             if (tight && !body.slice(1).some(x => startsBlock(x) || RE_LIST.test(x) || /^ {4}/.test(x))) inline(doc, body.join('\n'), li);
             else {
-              blocks(doc, body, li, prefix, ids, depth + 1, next);
+              blocks(doc, body, li, prefix, ids, depth + 1, ctx);
               // tight lists: unwrap single paragraphs
               if (tight && li.firstChild && li.firstChild.nodeName === 'P') {
                 const p = li.firstChild;
@@ -552,17 +560,26 @@
     }
   }
 
-  // ids: heading ids taken (by other cells), and given to the new ones;
-  // lazy: the code blocks are left for colorCode()
-  function renderMarkdown(src, doc, idPrefix, ids, lazy) {
+  // opts: {ids, langs, lazy}, or the Set ids alone.  ids: heading ids
+  // taken (by other cells), and given to the new ones; langs: the
+  // languages of the fenced code blocks, [{fence, syn, highlight}] (a
+  // language of lang-scheme.js's shape is one): a block whose language
+  // a fence takes (a RegExp) is marked data-syn=syn by the first such,
+  // and colored by its highlight up to HIGHLIGHT_MAX characters in all,
+  // or with lazy left for colorCode().  Without langs no block is
+  // marked; {fence, highlight} is one language, of syn ''
+  function renderMarkdown(src, doc, idPrefix, opts) {
+    const o = opts instanceof Set ? { ids: opts } : opts || {};
     const frag = doc.createDocumentFragment();
     const prefix = idPrefix || '';
     const lines = String(src == null ? '' : src).replace(/\r\n?/g, '\n').split('\n');
-    blocks(doc, lines, frag, prefix, ids || new Set(), 0, new Map());
+    const langs = (Array.isArray(o.langs) ? o.langs : o.fence ? [{ fence: o.fence, syn: '', highlight: o.highlight }] : [])
+      .filter(l => l && l.fence instanceof RegExp && typeof l.syn === 'string');
+    blocks(doc, lines, frag, prefix, o.ids instanceof Set ? o.ids : new Set(), 0, { next: new Map(), langs });
     // "#slug" links go to the headings, whose ids carry the prefix
     for (const a of frag.querySelectorAll('a[href^="#"]'))
       a.setAttribute('href', '#' + prefix + a.getAttribute('href').slice(1));
-    if (!lazy) colorCode(frag, doc);
+    if (!o.lazy && langs.length) colorCode(frag, syn => (langs.find(l => l.syn === syn) || {}).highlight);
     return frag;
   }
 
@@ -1419,232 +1436,31 @@
     return frag;
   }
 
-  // ---- Scheme text scanning
+  // ---- syntax highlighting
 
-  // Calls f(kind, i) for parens outside strings, comments and chars;
-  // returns the scanner state at the end.  As in CHICKEN's reader, #|,
-  // #; and "#! " (a script's first line) are comments at the start of a
-  // token only: in an atom, # is a constituent ("a#;b" is a# and a ; comment).
-  function scan(text, f) {
-    let depth = 0, stray = 0, mismatch = 0, inStr = false, inBar = false, block = 0, atom = false;
-    const n = text.length, opens = [];
-    for (let i = 0; i < n; i++) {
-      const c = text[i];
-      if (block) {
-        if (c === '|' && text[i + 1] === '#') { block--; i++; }
-        else if (c === '#' && text[i + 1] === '|') { block++; i++; }
-        continue;
-      }
-      if (inStr) { if (c === '\\') i++; else if (c === '"') inStr = false; continue; }
-      if (inBar) { if (c === '\\') i++; else if (c === '|') inBar = false; continue; }
-      const d = text[i + 1], was = atom;
-      atom = false;
-      if (c === '"') inStr = true;
-      else if (c === '|') inBar = atom = true;
-      else if (c === ';' || (c === '#' && d === '!' && !was && /[\s/]/.test(text[i + 2] || ''))) {
-        const j = text.indexOf('\n', i);
-        i = j < 0 ? n : j - 1;
-        if (f) f('comment', i);
-      }
-      else if (c === '#' && d === '|' && !was) { block = 1; i++; }
-      else if (c === '#' && d === ';' && !was) i++;     // a datum comment: its datum is read as any other
-      else if (c === '#' && d === '\\') { i += 2; atom = /\w/.test(text[i] || ''); }   // #\space goes on, #\( does not
-      else if (OPEN.includes(c)) { opens.push(c); depth++; if (f) f('open', i); }
-      else if (CLOSE.includes(c)) {
-        if (!depth) stray++;
-        else { if (OPEN.indexOf(opens.pop()) !== CLOSE.indexOf(c)) mismatch++; depth--; }   // "(a]": an error, it closes all the same
-        if (f) f('close', i);
-      }
-      else if (c === '\n') { if (f) f('newline', i, depth); }
-      else atom = !DELIM.test(c) && (was || c !== '`');   // a ` starting a token quotes it
-    }
-    return { depth, stray, mismatch, inStr: inStr || inBar, block: block > 0 };
-  }
-  // CHICKEN reads {} as () and [], and ends a token at these
-  const OPEN = '([{', CLOSE = ')]}', DELIM = /[\s()[\]{}";',]/, SPACE = /\s/;
+  // the code that colorCode() colors per call, by default; the rest is
+  // left plain (the editor has its own limit per cell)
+  const HIGHLIGHT_MAX = 32 * 1024;
 
-  function balance(text) {
-    const s = scan(String(text || ''));
-    return { depth: s.depth, stray: s.stray, mismatch: s.mismatch, open: s.inStr || s.block,
-             ok: !s.depth && !s.stray && !s.mismatch && !s.inStr && !s.block };
-  }
-
-  // one string per blank-line separated group of top-level forms
-  function splitForms(text) {
-    const t = String(text).replace(/\r\n?/g, '\n');
-    const out = [];
-    let start = 0, lineStart = 0;
-    scan(t, (kind, i, depth) => {
-      if (kind !== 'newline' || depth) return;
-      if (/^[ \t]*$/.test(t.slice(lineStart, i)) && t.slice(start, lineStart).trim()) {
-        out.push(t.slice(start, lineStart));
-        start = i + 1;
-      }
-      lineStart = i + 1;
-    });
-    const rest = t.slice(start);
-    if (rest.trim()) out.push(rest);
-    return out.map(trimBlankLines).filter(s => s.trim());
-  }
-  function trimBlankLines(s) { return s.replace(/^(?:[ \t]*\n)+/, '').replace(/(?:\n[ \t]*)+$/, '').replace(/[ \t]+$/, ''); }
-
-  // ---- Scheme syntax highlighting
-
-  const HIGHLIGHT_MAX = 32 * 1024;      // code colored per renderMarkdown()/colorCode(); the rest is left plain
-
-  // the special forms and core macros of R7RS and CHICKEN (and any
-  // define...), colored at the head of a form only: elsewhere they are
-  // variables or data
-  const SPECIAL = new Set((': and and-let* assert assume begin begin-for-syntax case case-lambda compiler-typecase cond ' +
-    'cond-expand condition-case current-module cut cute declare delay delay-force do else er-macro-transformer eval-when ' +
-    'export export/rename fluid-let foreign-code foreign-declare foreign-lambda foreign-lambda* foreign-primitive ' +
-    'foreign-safe-lambda foreign-safe-lambda* foreign-type-size foreign-value functor guard handle-exceptions if import ' +
-    'import-for-syntax import-syntax import-syntax-for-syntax include include-ci include-relative ir-macro-transformer ' +
-    'lambda let let* let*-values let-compiler-syntax let-location let-optionals let-optionals* let-syntax let-values ' +
-    'letrec letrec* letrec-syntax letrec-values location module named-lambda nth-value optional or parameterize ' +
-    'quasiquote quote rec receive reexport require-extension require-library rsc-macro-transformer select set! ' +
-    'set!-values syntax syntax-error syntax-rules the time unless unquote unquote-splicing when').split(' '));
-  // numbers: radix and exactness prefixes, then a real or a complex
-  // number (decimals and exponents in radix 10 only)
-  const NUMBER = (() => {
-    const num = (radix, u) => {
-      const real = '(?:[+-]?' + u + '|[+-](?:inf|nan)\\.0)', imag = '[+-](?:' + u + '|(?:inf|nan)\\.0)?i';
-      return '(?:#[ei])?' + radix + '(?:#[ei])?(?:' + real + '(?:' + imag + '|@' + real + ')?|' + imag + ')';
-    };
-    return new RegExp('^(?:' + [num('(?:#d)?', '(?:\\d+(?:/\\d+)?|\\d+\\.\\d*|\\.\\d+)(?:e[+-]?\\d+)?'),
-                                num('#x', '[\\da-f]+(?:/[\\da-f]+)?'), num('#o', '[0-7]+(?:/[0-7]+)?'),
-                                num('#b', '[01]+(?:/[01]+)?')].join('|') + ')$', 'i');
-  })();
-  function atomKind(s) {
-    if (s.includes('|')) return '';
-    if (NUMBER.test(s)) return 'number';
-    if (s[0] === '#') return /^#(?:[tf]|true|false|!.+)$/i.test(s) ? 'constant' : /^#:./.test(s) ? 'keyword' : '';
-    return s.length > 1 && s.endsWith(':') ? 'keyword' : '';
-  }
-
-  // [kind, text] pieces whose texts add up to the Scheme source, in
-  // linear time.  Kinds: '' (spaces, symbols), comment (also a #; datum),
-  // string, char, number, constant (#t, #!eof), keyword (#:k, k:),
-  // special (the head of a special form, not in quoted data), quote
-  // (' ` , ,@ and a quoted symbol), paren.  Strings, comments, characters
-  // and parens are found as scan() finds them; unterminated ones run to
-  // the end.
-  function highlight(text) {
-    const t = String(text), n = t.length, out = [];
-    // data: per open list, whether it is quoted data; pre: the prefix
-    // before the next datum, q(uote) or u(nquote); saved: head and pre
-    // before a #; datum, which the reader drops
-    const data = [];
-    let i = 0, head = false, pre = '', dc = 0, dcAt = 0, saved = null;
-    // the end of an atom from j, through |...| parts and #\x, as scan() reads them
-    const atomEnd = j => {
-      while (j < n) {
-        const c = t[j];
-        if (c === '|') {
-          for (j++; j < n && t[j] !== '|'; j++) if (t[j] === '\\') j++;
-          j++;
-        } else if (c === '#' && t[j + 1] === '\\') j += 3;
-        else if (DELIM.test(c)) break;
-        else j++;
-      }
-      return Math.min(j, n);
-    };
-    const put = (k, j) => {
-      const last = out[out.length - 1];
-      if (last && last[0] === k) last[2] = j; else out.push([k, i, j]);
-      i = j;
-    };
-    while (i < n) {
-      const c = t[i], d = t[i + 1];
-      let j = i + 1, k = '', datum = false;
-      if (SPACE.test(c)) {
-        while (j < n && SPACE.test(t[j])) j++;
-        put(dc ? 'comment' : '', j);
-        continue;
-      }
-      if (c === ';' || (c === '#' && d === '!' && /[\s/]/.test(t[i + 2] || ''))) {
-        j = t.indexOf('\n', i);
-        put('comment', j < 0 ? n : j);
-        continue;
-      }
-      if (c === '#' && d === '|') {
-        let nest = 1;
-        for (j = i + 2; j < n && nest; j++) {
-          if (t[j] === '|' && t[j + 1] === '#') { nest--; j++; }
-          else if (t[j] === '#' && t[j + 1] === '|') { nest++; j++; }
-        }
-        put('comment', Math.min(j, n));
-        continue;
-      }
-      const depth = data.length;
-      if (c === '#' && d === ';') {
-        if (!dc) { dcAt = depth; saved = [head, pre]; }
-        if (depth === dcAt) dc++;
-        put('comment', i + 2);
-        continue;
-      }
-      if (OPEN.includes(c)) { k = 'paren'; data.push(pre === 'q' || (pre !== 'u' && !!data[depth - 1])); }
-      else if (CLOSE.includes(c)) {
-        k = 'paren';
-        if (dc && depth === dcAt) dc = 0;            // "(a #;)": nothing to comment out
-        data.pop();
-        datum = true;
-      } else if (c === '"') {
-        for (; j < n && t[j] !== '"'; j++) if (t[j] === '\\') j++;
-        j = Math.min(j + 1, n);
-        k = 'string'; datum = true;
-      } else if (c === '\'' || c === '`') k = 'quote';
-      else if (c === ',') { if (d === '@') j = i + 2; k = 'quote'; }
-      else if (c === '#' && d === '\\') {
-        j = Math.min(i + 3, n);
-        const x = t.charCodeAt(i + 2), y = t.charCodeAt(i + 3);
-        if (x >= 0xd800 && x < 0xdc00 && y >= 0xdc00 && y < 0xe000) j = i + 4;   // a surrogate pair
-        else if (/\w/.test(t[i + 2] || '')) j = atomEnd(j);   // #\space, #\x41
-        k = 'char'; datum = true;
-      } else if (c === '#' && d === '(') { j = i + 2; k = 'paren'; data.push(pre !== 'u'); }
-      else if (c === '#' && /^#u8\(/i.test(t.slice(i, i + 4))) { j = i + 4; k = 'paren'; data.push(true); }
-      else if (c === '#' && (d === '\'' || d === '`' || d === ',')) { j = t[i + 2] === '@' && d === ',' ? i + 3 : i + 2; k = 'quote'; }
-      else {
-        j = Math.max(atomEnd(c === '#' ? i + 1 : i), i + 1);
-        const s = t.slice(i, j);
-        k = atomKind(s);
-        if (!k && head && !data[depth - 1] && (SPECIAL.has(s) || /^define(?:-|$)/.test(s))) k = 'special';
-        else if (!k && pre) k = 'quote';
-        datum = true;
-      }
-      head = k === 'paren' && OPEN.includes(c);
-      pre = k === 'quote' && !datum ? (t[j - 1] === ',' || t[j - 1] === '@' ? 'u' : 'q') : '';
-      put(dc ? 'comment' : k, j);
-      if (datum && dc && data.length === dcAt && !--dc) [head, pre] = saved;
-    }
-    return out.map(([k, a, b]) => [k, t.slice(a, b)]);
-  }
-
-  // the pieces of highlight() line by line, without the newlines
-  function highlightLines(pieces) {
+  // The pieces of highlight(text) line by line, without the line breaks:
+  // TEXT is a string, or the pieces of a highlighter already
+  function highlightLines(text, highlight) {
     const lines = [[]];
-    for (const [k, s] of pieces) {
+    for (const [k, s] of Array.isArray(text) ? text : highlight(String(text))) {
       const parts = s.split('\n');
-      parts.forEach((x, j) => { if (j) lines.push([]); if (x) lines[lines.length - 1].push([k, x]); });
+      for (let j = 0; j < parts.length; j++) {
+        if (j) lines.push([]);
+        if (parts[j]) lines[lines.length - 1].push([k, parts[j]]);
+      }
     }
     return lines;
   }
 
-  // ---- JavaScript (js-lexer.js): plain text and no brackets without it
-
-  function highlightJs(text) {
-    const t = String(text);
-    return Lexer ? Lexer.highlight(t) : t ? [['', t]] : [];
-  }
-  function balanceJs(text) {
-    return Lexer ? Lexer.balance(String(text || '')) : { depth: 0, stray: 0, mismatch: 0, open: false, ok: true };
-  }
-
-  // highlight() (highlightJs() for LANG 'js') as DOM: spans of class
-  // syn-KIND, text nodes for plain text
-  function highlightDom(text, doc, lang) {
+  // The pieces as DOM: a span of class syn-KIND for each piece of a kind,
+  // a text node for the plain ones; createElement and textContent only
+  function highlightDom(doc, pieces) {
     const frag = doc.createDocumentFragment();
-    for (const [k, s] of (lang === 'js' ? highlightJs : highlight)(String(text))) {
+    for (const [k, s] of pieces) {
       if (!k) { frag.appendChild(doc.createTextNode(s)); continue; }
       const e = doc.createElement('span');
       e.className = 'syn-' + k;
@@ -1654,18 +1470,23 @@
     return frag;
   }
 
-  // colors the Scheme and JavaScript code blocks of renderMarkdown(src,
-  // doc, prefix, ids, true) under root, up to HIGHLIGHT_MAX characters in all
-  function colorCode(root, doc) {
-    let budget = HIGHLIGHT_MAX;
+  // Colors the code blocks that renderMarkdown marked (code[data-syn])
+  // under root, each with the highlighter that lookup gives for its
+  // data-syn (none: it stays plain), each at most once, up to BUDGET
+  // characters in all (HIGHLIGHT_MAX by default): a block larger than
+  // what is left stays plain.  Answers the budget left
+  function colorCode(root, lookup, budget) {
+    let left = budget === undefined ? HIGHLIGHT_MAX : budget;
+    const doc = root.ownerDocument || root;
     for (const code of root.querySelectorAll('code[data-syn]')) {
-      const lang = code.getAttribute('data-syn') === 'js' ? 'js' : 'scheme';
+      const highlight = lookup(code.getAttribute('data-syn'));
       code.removeAttribute('data-syn');
       const text = code.textContent;
-      if (text.length > budget) continue;
-      budget -= text.length;
-      code.replaceChildren(highlightDom(text, doc, lang));
+      if (typeof highlight !== 'function' || text.length > left) continue;
+      left -= text.length;
+      code.replaceChildren(highlightDom(doc, highlight(text)));
     }
+    return left;
   }
 
   // ---- ids
@@ -1681,75 +1502,6 @@
     return 'c' + r + (++idSeq).toString(36);
   }
   const ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
-
-  // ---- .scm percent format
-
-  const MARK = /^;;\s?%%(.*)$/;
-  // a line of a cell that would read as a marker, or as such a line
-  // escaped, is written with one more backslash after the ";;"
-  const escapeMark = l => l.replace(/^(;;\s?)(\\*%%)/, '$1\\$2');
-  const unescapeMark = l => l.replace(/^(;;\s?)\\(\\*%%)/, '$1$2');
-
-  function splitPercent(text) {
-    const lines = String(text).replace(/^﻿/, '').replace(/\r\n?/g, '\n').split('\n');
-    let title = '';
-    if (!lines.some(l => MARK.test(l))) {
-      const cells = [];
-      const forms = splitForms(lines.join('\n'));
-      // a leading notebook header is not a cell
-      if (forms.length && /^(;;[^\n]*\n?)+$/.test(forms[0] + '\n')) {
-        const m = /^;; CHICKEN notebook: (.*)$/m.exec(forms[0]);
-        if (m) { title = m[1].trim(); forms.shift(); }
-      }
-      for (const f of forms) cells.push({ id: newId(), type: 'code', source: f });
-      return { title, cells };
-    }
-    const cells = [];
-    let cur = null;
-    const pre = [];
-    const close = () => {
-      if (!cur) return;
-      let src = cur.lines;
-      if (cur.type === 'markdown' || cur.lang === 'js') src = src.map(l => l.replace(/^;; ?/, ''));
-      cur.source = trimBlankLines(src.join('\n'));
-      delete cur.lines;
-      cells.push(cur);
-    };
-    for (const l of lines) {
-      const m = MARK.exec(l);
-      if (m) {
-        close();
-        cur = /\[\s*markdown\s*\]/i.test(m[1]) ? { id: newId(), type: 'markdown', lines: [] }
-          : /\[\s*javascript\s*\]/i.test(m[1]) ? { id: newId(), type: 'code', lang: 'js', lines: [] }
-          : { id: newId(), type: 'code', lines: [] };
-        continue;
-      }
-      if (cur) cur.lines.push(unescapeMark(l)); else pre.push(l);
-    }
-    close();
-    const head = pre.join('\n');
-    const mt = /^;; CHICKEN notebook: (.*)$/m.exec(head);
-    if (mt) title = mt[1].trim();
-    const rest = trimBlankLines(pre.filter(l => !/^;; (-\*-.*-\*-|CHICKEN notebook: .*)$/.test(l)).join('\n'));
-    if (rest.trim()) cells.unshift({ id: newId(), type: 'code', source: rest });
-    return { title, cells };
-  }
-
-  function toPercent(nb) {
-    const out = [';; -*- mode: scheme -*-', ';; CHICKEN notebook: ' + String(nb.title || 'Untitled').replace(/\n/g, ' '), ''];
-    for (const c of nb.cells) {
-      // markdown and JavaScript: commented, so that the file is Scheme
-      if (c.type === 'markdown' || c.lang === 'js') {
-        out.push(c.type === 'markdown' ? ';; %% [markdown]' : ';; %% [javascript]');
-        for (const l of String(c.source).split('\n')) out.push(l ? escapeMark(';; ' + l) : ';;');
-      } else {
-        out.push(';; %%');
-        out.push(String(c.source).split('\n').map(escapeMark).join('\n'));
-      }
-      out.push('');
-    }
-    return out.join('\n');
-  }
 
   // ---- JSON format
 
@@ -1917,7 +1669,6 @@
     };
   }
 
-  return { renderMarkdown, sanitizeMarkup, splitPercent, toPercent, toJson, fromJson, balance, balanceJs, splitForms,
-           highlight, highlightJs, highlightLines, highlightDom, colorCode, scan, newId, safeHref, safeImageSrc, slug, LIMITS,
-           limitOutputs, tidyHtml, dropHandlers, rebuildHtml, MAX_NEST, MAX_WORK };
+  return { renderMarkdown, sanitizeMarkup, toJson, fromJson, highlightLines, highlightDom, colorCode, newId, safeHref,
+           safeImageSrc, slug, LIMITS, limitOutputs, tidyHtml, dropHandlers, rebuildHtml, MAX_NEST, MAX_WORK, HIGHLIGHT_MAX };
 });

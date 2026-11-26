@@ -30,7 +30,8 @@
  * is pure, and takes no global when it is called.
  *
  * The JavaScript of notebook cells and of the REPL's ,js runs in the
- * worker (webjs-pre.js), and the page shows it: both use this file.
+ * worker (webjs-pre.js), and the page shows it (lang-js.js): both use
+ * this file.
  *
  *   tokens(src)      the tokens of SRC, {t, s, e, d}: type, range [s, e)
  *                    and the depth of brackets at its start (see below)
@@ -41,7 +42,7 @@
  *                    a bracket, a string, a template or a comment, and
  *                    no line ended a string in it (an error already)
  *   balance(src)     {depth, stray, mismatch, open, ok}, as
- *                    notebook-lib.js's balance of Scheme
+ *                    lang-scheme.js's balance of Scheme
  *   highlight(src)   [[kind, text], ...] whose texts make SRC, kind a
  *                    class of the page's (.syn-KIND) or ''
  *   frames(stack)    the frames of an Error's stack that are the user's

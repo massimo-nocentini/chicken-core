@@ -28,8 +28,9 @@
 <!-- The page runs the unmodified csi in a Web Worker (repl-worker.js) and
   the chicken compiler in another (compiler-worker.js); repl.js drives
   both.  The Notebook tab (notebook.js, with notebook-lib.js, the
-  kernel client nb-kernel.js and js-lexer.js for JavaScript cells) runs
-  a second csi worker of its own.
+  languages of its cells lang-scheme.js, with percent-format.js for .scm
+  files, and lang-js.js, with js-lexer.js, and the kernel client
+  nb-kernel.js) runs a second csi worker of its own.
   session-store.js and sessions.js keep named saves of the console and
   of notebooks in the browser's IndexedDB; packages.js (with
   package-check.js) loads packages of compiled extensions.  states.js,
@@ -1361,6 +1362,9 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; padding-to
 <script src="repl.js?v=@BUILD@"></script>
 <script src="js-lexer.js?v=@BUILD@"></script>
 <script src="notebook-lib.js?v=@BUILD@"></script>
+<script src="percent-format.js?v=@BUILD@"></script>
+<script src="lang-scheme.js?v=@BUILD@"></script>
+<script src="lang-js.js?v=@BUILD@"></script>
 <script src="nb-kernel.js?v=@BUILD@"></script>
 <script src="notebook.js?v=@BUILD@"></script>
 <script src="sessions.js?v=@BUILD@"></script>

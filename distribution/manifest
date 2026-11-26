@@ -337,6 +337,9 @@ emscripten/web/compiler-worker.js
 emscripten/web/nb-kernel.js
 emscripten/web/notebook.js
 emscripten/web/notebook-lib.js
+emscripten/web/percent-format.js
+emscripten/web/lang-scheme.js
+emscripten/web/lang-js.js
 emscripten/web/session-store.js
 emscripten/web/sessions.js
 emscripten/deploy/README.txt
