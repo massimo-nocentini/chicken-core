@@ -73,9 +73,9 @@ The last sends a fix made in the project back here.  The build copies
 
 runs `tests/neutral-check.js` and loads each module that needs no
 page in node.  The neutrality check reads the scripts for CHICKEN's
-words; an engine that adopts them adds its own.  The checks with an engine are the engine's: chicken-core
-runs its harnesses and its Playwright suite over the page it builds
-(`make wasm-check`).
+words; an engine that adopts them adds its own.  The checks with an
+engine are the engine's: chicken-core runs its harnesses and its
+Playwright suite over the page it builds (`make wasm-check`).
 
 ## License
 
