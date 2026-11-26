@@ -132,10 +132,28 @@
       try { localStorage.setItem(E.storagePrefix + k, v); return true; } catch (e) { return false; }
     },
   };
+  // An engine's setting as stored, in the syntax of its version: a value
+  // stored by an older one is rewritten once (the version is stored
+  // first: a value rewritten twice could change its meaning, one left
+  // as it was only reads as it does now)
+  function loadSetting(f) {
+    const v = store.get(f.id, null);
+    if (v === null || !f.version) return v === null ? f.def : v;
+    const from = Number(store.get(f.id + '.version', '1')) || 1;
+    if (from >= f.version) return v;
+    const u = String(f.upgrade(v, from));
+    if (store.set(f.id + '.version', String(f.version))) store.set(f.id, u);
+    return u;
+  }
+  function saveSetting(f, v) {
+    if (f.version) store.set(f.id + '.version', String(f.version));
+    store.set(f.id, v);
+  }
+
   const touch = matchMedia('(pointer: coarse)').matches;
   // the engine's (E.settings: .csirc and csi's arguments), then the page's
   const settings = {
-    ...Object.fromEntries(E.settings.map(f => [f.id, store.get(f.id, f.def)])),
+    ...Object.fromEntries(E.settings.map(f => [f.id, loadSetting(f)])),
     sliceMs: Number(store.get('sliceMs', '50')) || 50,
     quotes: store.get('quotes', touch ? '1' : '0') === '1',
     theme: store.get('theme', 'auto'),
@@ -1074,7 +1092,7 @@
     settings.theme = th ? th.value : 'auto';
     const ar = document.querySelector('input[name="arch"]:checked');
     settings.arch = ar ? ar.value : 'auto';
-    for (const f of E.settings) store.set(f.id, settings[f.id]);
+    for (const f of E.settings) saveSetting(f, settings[f.id]);
     store.set('sliceMs', String(settings.sliceMs));
     store.set('quotes', settings.quotes ? '1' : '0');
     store.set('theme', settings.theme);

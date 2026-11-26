@@ -266,6 +266,14 @@ async function partL() {
        'argsFor: quotes');
     eq(Engine.kernel.initFields({ args: "-I /home/o'brien -R srfi-1", csirc: '' }).args,
        ['-I', "/home/o'brien", '-R', 'srfi-1', '-n', '-e', '(##webnb#kernel)'], 'initFields: a quote left open');
+    // Arguments saved by version 1 (split at white space, quotes plain
+    // characters) are rewritten to split to the same words
+    const A = Engine.settings.find(f => f.id === 'args');
+    eq(A.version, 2, 'args: version');
+    for (const v of [`-I /home/o'brien -I /home/d'arcy -R srfi-1`, `a"b  c`, `o'b"x\t-w`, `-e '(x)'`, ` -R srfi-1 `, `'' ""`])
+      eq(C.argsFor({ args: A.upgrade(v, 1), csirc: 'x' }), v.split(/\s+/).filter(w => w), 'args: upgraded ' + v);
+    eq(A.upgrade(' -R  srfi-1 ', 1), ' -R  srfi-1 ', 'args: no quote, as it was');
+    eq(A.upgrade(`-I /home/o'brien`, 2), `-I /home/o'brien`, 'args: version 2 as it is');
     const base = { type: 'init', sliceMs: 50 };
     const m = C.initMessage(base, { args: '-w', csirc: '(define a 1)' });
     assert(m === base, 'initMessage completes its base');

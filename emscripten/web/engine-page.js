@@ -52,10 +52,15 @@
  *   workerScript, wasmName        the interpreter's worker and module
  *                                   (beside the page, or in the
  *                                   directory of the build chosen)
- *   settings [{id, input, def}]   the engine's settings: the key in the
+ *   settings [{id, input, def, version?, upgrade?}]
+ *                                 the engine's settings: the key in the
  *                                   page's settings and storage, the
  *                                   input of the Settings dialog, the
- *                                   default
+ *                                   default; a setting whose syntax
+ *                                   changed has its version (1 at
+ *                                   first), and upgrade(value, from)
+ *                                   rewrites a value stored by version
+ *                                   from
  *   console                       promptEnd (csi's prompt ending the
  *                                   output), promptSplit (its prompts as
  *                                   the one group of a split, which are
@@ -117,8 +122,9 @@
   // '…' and "…" quote (white space included) and join the word they
   // touch, as in a shell, but with no escapes: -e '(print "a b")' works.
   // A quote that is never closed is a character of its word, and the
-  // words after it are split as usual: a value saved before quotes
-  // meant anything (-I /home/o'brien -R srfi-1) keeps its options.
+  // words after it are split as usual (-I /home/o'brien -R srfi-1).
+  // A value saved before quotes meant anything is rewritten once, when
+  // it is loaded (upgradeArgs).
   function splitArgs(s) {
     const str = String(s), out = [];
     const last = { '"': str.lastIndexOf('"'), "'": str.lastIndexOf("'") };
@@ -136,6 +142,21 @@
     }
     if (cur !== null) out.push(cur);
     return out;
+  }
+
+  // The Arguments setting saved by a page of version 1, where words were
+  // split at white space and quotes were characters like any other, in
+  // the syntax of splitArgs, with the same words: a word with an
+  // apostrophe is quoted with "…", one with a quote with '…', and one
+  // with both has each of them quoted alone (o'b"x -> o"'"b'"'x).
+  function upgradeArgs(s, from) {
+    const str = String(s);
+    if (from >= 2 || !/['"]/.test(str)) return str;
+    const words = str.split(/\s+/).filter(w => w);
+    return words.map(w => !/['"]/.test(w) ? w
+      : w.indexOf('"') < 0 ? '"' + w + '"'
+      : w.indexOf("'") < 0 ? "'" + w + "'"
+      : [...w].map(c => (c === "'" ? '"\'"' : c === '"' ? "'\"'" : c)).join('')).join(' ');
   }
 
   function argsFor(s) {
@@ -394,7 +415,8 @@
     workerScript: 'repl-worker.js',
     wasmName: 'chicken-repl.wasm',
     settings: Object.freeze([Object.freeze({ id: 'csirc', input: 'set-csirc', def: '' }),
-                             Object.freeze({ id: 'args', input: 'set-args', def: '' })]),
+                             Object.freeze({ id: 'args', input: 'set-args', def: '',
+                                            version: 2, upgrade: upgradeArgs })]),
     console: Object.freeze({ promptEnd: PROMPT_END, promptSplit: PROMPT_SPLIT, detectPrompt, argsFor, initMessage,
                              straightenQuotes }),
     kernel: Object.freeze({ kernelArgv, initFields }),

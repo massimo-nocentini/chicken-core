@@ -982,8 +982,7 @@ async function runBrowser(name) {
       await args(`-e '(print "a  b" (string-length "x y"))'`);
       await waitStatus('exited', 60000);
       await waitSince(/\na  b3\n[\s\S]*process exited \(code 0\)/);
-      // a quote left open (in a value saved before quotes meant anything)
-      // is a character: the options after it are kept
+      // a quote left open is a character: the options after it are kept
       await args(`-e (print'hi) -e (exit(+(*)41))`);
       await waitStatus('exited', 60000);
       await waitSince(/\nhi\n[\s\S]*process exited \(code 42\)/);
@@ -991,6 +990,30 @@ async function runBrowser(name) {
       await args('');
       await waitStatus('ready', 60000);
       await waitTerm(/#;1> $/);
+    }
+  });
+
+  await check(P + 'REPL: Arguments saved before quotes meant anything are rewritten once, to the same words', async () => {
+    const K = ['chicken-repl.args', 'chicken-repl.args.version'];
+    const old = await page.evaluate(K => K.map(k => localStorage.getItem(k)), K);
+    // version 1 split at white space: each apostrophe was a character
+    const legacy = `-e (print'a) -e (print'b) -e (exit(+(*)41))`;
+    await page.evaluate(([K, v]) => { localStorage.setItem(K[0], v); localStorage.removeItem(K[1]); }, [K, legacy]);
+    const f = await context.newPage();
+    try {
+      await f.goto(base + 'index.html');
+      await f.waitForFunction(() => /^a\nb\n[\s\S]*process exited \(code 42\)/.test(document.getElementById('term').textContent),
+                              null, { timeout: 60000 });
+      const now = await f.evaluate(K => K.map(k => localStorage.getItem(k)), K);
+      assert(now[1] === '2' && now[0] === `-e "(print'a)" -e "(print'b)" -e (exit(+(*)41))`, 'rewritten: ' + JSON.stringify(now));
+      await f.reload();
+      await f.waitForFunction(() => /process exited \(code 42\)/.test(document.getElementById('term').textContent), null, { timeout: 60000 });
+      const again = await f.evaluate(K => K.map(k => localStorage.getItem(k)), K);
+      assert(JSON.stringify(again) === JSON.stringify(now), 'once: ' + JSON.stringify(again));
+    } finally {
+      await f.close();
+      await page.evaluate(([K, old]) => K.forEach((k, i) => (old[i] === null ? localStorage.removeItem(k) : localStorage.setItem(k, old[i]))),
+                          [K, old]);
     }
   });
 
