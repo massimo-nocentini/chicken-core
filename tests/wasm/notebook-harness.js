@@ -27,7 +27,9 @@
 //
 // WEB_DIR is a built web directory (build-wasm/web).  Part L tests the
 // pure functions of the page's libraries (js-lexer.js, notebook-lib.js's
-// JavaScript cells) and the constants of states.js.  Part K drives the
+// JavaScript cells, heading ids and markup sanitizer: tidyHtml,
+// dropHandlers, and sanitizeMarkup on a stand-in DOM) and the constants
+// of states.js.  Part K drives the
 // kernel ("csi -n -e (##webnb#kernel)") through repl-driver.js: it posts
 // requests with post() and reads the events on fd 3.  Part C drives the
 // page's client, nb-kernel.js, against the real WEB_DIR/repl-worker.js
@@ -346,6 +348,246 @@ async function partL() {
        ['syn-paren', 'syn-special', 'syn-string', 'syn-paren'], 'Scheme without lang');
     eq(NbLib.balanceJs('f({').depth, 2, 'balanceJs');
   });
+
+  await check('L-MD1 renderMarkdown: heading ids id, id-2, id-3, ... found in time linear in the headings', async () => {
+    const D = standInDom();
+    const ids = (src, taken) => NbLib.renderMarkdown(src, D.doc, 'p-', taken, true).querySelectorAll('*')
+      .filter(e => /^h[1-6]$/.test(e.localName)).map(h => h.id);
+    eq(ids('# x\n# x\n## x\n# y'), ['p-x', 'p-x-2', 'p-x-3', 'p-y'], 'in one source');
+    const taken = new Set(['p-x-2']);
+    eq(ids('# x\n# x\n# x', taken), ['p-x', 'p-x-3', 'p-x-4'], 'around one taken');
+    eq(ids('> # x\n\n- a\n  # x', taken), ['p-x-5', 'p-x-6'], 'in a quote and a list, with the ids of another cell');
+    // the ids looked up: each heading once, and the suffixes of the same
+    // text are not tried again (they were 4.5 million for 3000)
+    class Probed extends Set { has(x) { this.probes = (this.probes || 0) + 1; return super.has(x); } }
+    const many = new Probed();
+    NbLib.renderMarkdown('# x\n'.repeat(3000), D.doc, 'p-', many, true);
+    assert(many.size === 3000 && many.has('p-x-3000') && many.probes < 3 * 3000, 'probes for 3000 "# x": ' + many.probes);
+  });
+
+  // what the parser reads of an html output: tidyHtml writes every element
+  // closed by its own end tag (void and self-closed ones at once), with
+  // double-quoted values and no < but of a tag or an empty comment; the
+  // depth it reaches
+  const WRITTEN = /<(\/?)([^\t\n\f \/>]+)((?: [^\t\n\f \/>"'<=\0]+="[^"]*")*)(\/?)>|<!---->|([^<]+)|(<)/y;
+  function nestsAsWritten(out) {
+    const stack = [];
+    let max = 0;
+    WRITTEN.lastIndex = 0;
+    while (WRITTEN.lastIndex < out.length) {
+      const at = WRITTEN.lastIndex, m = WRITTEN.exec(out);
+      if (!m || m[6]) throw new Error('not a tag at ' + at + ': ' + J(out.slice(at, at + 40)));
+      if (m[5] !== undefined || m[0] === '<!---->') continue;
+      if (m[1]) {
+        const open = stack.pop();
+        if (open !== m[2]) throw new Error('</' + m[2] + '> closes ' + open + ' at ' + at);
+      } else if (!m[4]) max = Math.max(max, stack.push(m[2]));
+    }
+    return max;
+  }
+  const tidyError = s => { try { NbLib.tidyHtml(s); return null; } catch (e) { return e.message; } };
+
+  await check('L-SAN1 tidyHtml writes the markup again: no handler, nor <base>, a <bdi> and dir encoded, implied end tags', async () => {
+    const cases = [
+      ['<p class="x" onclick="alert(1)">rich <b>html</b> <img src=x onerror="y">', '<p>rich <b>html</b> <img src="x"/>'],
+      ['<details name=a open ontoggle=f><summary>s</summary>d</details>', '<details open=""><summary>s</summary>d</details>'],
+      ['<svg><foreignObject><b>x</b></foreignObject><rect onclick=f width=2 /></svg>', '<svg><rect width="2"></rect></svg>'],
+      ['<base href=x><p>b</p>', '<p>b</p>'],
+      ['<style>x</style>y<script>if (a</b) "</script>"</script>z', 'y"z'],
+      ['<p dir=rtl>x</p><bdi dir=ltr id=b>y</bdi><bdi>z</bdi>',
+       '<p data-nb-dir="rtl">x</p><span data-nb-bdi="" data-nb-dir="ltr" id="b">y</span><span data-nb-bdi="">z</span>'],
+      ['<p>a<p>b', '<p>a</p><p>b'],
+      ['<ul><li>a<li>b</ul>', '<ul><li>a</li><li>b</li></ul>'],
+      ['<table><tr><td>1<td>2<tr><td>3</table>', '<table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>'],
+      ['<b><i>x</b>y</i>', '<b><i>x</i></b><i>y</i>'],
+      ['<div title="</div>">x', '<div title="&lt;/div>">x'],
+      ['<math><mi><b>x</b></mi></math>y', 'y'],
+      ['<foo bar=1>x</foo>', '<nb-w>x</nb-w>'],
+      ['a<!-- c -->b<?pi?>c<!doctype html>d', 'abcd'],
+      ['a\r\nb\rc', 'a\nb\nc'],
+    ];
+    for (const [src, want] of cases) eq(NbLib.tidyHtml(src), want, J(src));
+  });
+
+  await check('L-SAN2 tidyHtml refuses what nests too deep, at once; it writes 65 levels; linear on 4 MB inputs', async () => {
+    for (const [k, src] of Object.entries({ div: '<div>'.repeat(100000), rt: '<rt>'.repeat(100000),
+                                             'li dd': '<li><dd>'.repeat(50000), 'div/': '<div/>'.repeat(100000) })) {
+      const t = now(), e = tidyError(src), ms = now() - t;
+      assert(e === 'the HTML nests more than 4096 elements deep' && ms < 1000, k + ': ' + e + ' in ' + ms.toFixed(0) + ' ms');
+    }
+    const t = now(), e = tidyError('<span>'.repeat(4000) + '<hr>'.repeat(1000000)), ms = now() - t;
+    assert(e === 'the HTML is too large for how deeply it nests' && ms < 1000, 'span hr: ' + e + ' in ' + ms.toFixed(0) + ' ms');
+    eq([NbLib.MAX_NEST, tidyError('<div>'.repeat(4097))], [4096, 'the HTML nests more than 4096 elements deep'], '4097 <div>');
+    eq(nestsAsWritten(NbLib.tidyHtml('<div>'.repeat(4096) + 'x')), 65, '4096 <div> are fine, and 65 are written');
+    eq(nestsAsWritten(NbLib.tidyHtml('<p>a<li>b<td>c'.repeat(20000))), 2, 'unclosed <p>, <li> and <td> do not nest');
+    const bdi = NbLib.tidyHtml('<bdi>' + '<span dir=auto>t</span>'.repeat(20000));
+    assert(!/<bdi|\sdir=/.test(bdi) && nestsAsWritten(bdi) === 2, 'a <bdi> and dir: ' + J(bdi.slice(0, 80)));
+    const inputs = {
+      '<': '<'.repeat(4000000), 'unclosed comments': '<!--'.repeat(1000000), 'unclosed tag': '<a ' + 'b '.repeat(2000000),
+      'handlers': '<p onclick="x">t</p>'.repeat(200000), 'text': 'word '.repeat(800000),
+      'table': '<table>' + '<tr><td>1</td><td><b>2</b></td></tr>'.repeat(50000) + '</table>',
+    };
+    for (const [k, src] of Object.entries(inputs)) {
+      const t = now();
+      let e = null, out = '';
+      try { out = NbLib.tidyHtml(src); nestsAsWritten(out); } catch (x) { e = x.message; }
+      const ms = now() - t;
+      assert(!e && ms < 5000 && !/ on/i.test(out), k + ': ' + e + ' in ' + ms.toFixed(0) + ' ms');
+    }
+  });
+
+  await check('L-SAN3 dropHandlers takes the handlers out of an SVG, and nothing else; linear on 4 MB inputs', async () => {
+    const cases = [
+      ['<svg xmlns="http://www.w3.org/2000/svg"><rect onclick="x" width="2"/></svg>',
+       '<svg xmlns="http://www.w3.org/2000/svg"><rect width="2"/></svg>'],
+      ['<rect width="2" ONLOAD = \'a>"b\' />', '<rect width="2" />'],
+      ['<a xlink:onclick="x" href="#h">t</a>', '<a href="#h">t</a>'],
+      ['<g\n\tonmouseover="x"\n>t</g>', '<g\n>t</g>'],
+      ['<!-- <rect onclick="x"/> --><rect onclick="y"/>', '<!-- <rect onclick="x"/> --><rect/>'],
+      ['<text>a > b</text><rect onclick="x"/>', '<text>a > b</text><rect/>'],
+      ['<!DOCTYPE svg [<!ENTITY e "x>y"> <!-- ] -->]><svg onload="x"/>', '<!DOCTYPE svg [<!ENTITY e "x>y"> <!-- ] -->]><svg/>'],
+      ['<![CDATA[<rect onclick="x"/>]]>'], ['<rect width="2"/>'], ['<rect onclick=x width="2"/>'], ['<rect width="2" onclick="x'],
+      ['a < b'],
+    ];
+    for (const [src, want] of cases) eq(NbLib.dropHandlers(src), want === undefined ? src : want, J(src));
+    const inputs = { 'handlers': '<r a="1" onclick="x"/>'.repeat(200000), '<': '<'.repeat(4000000),
+                     'attributes': '<r ' + 'a="1" '.repeat(700000), 'comments': '<!--'.repeat(1000000) };
+    for (const [k, src] of Object.entries(inputs)) {
+      const t = now(), r = NbLib.dropHandlers(src), ms = now() - t;
+      assert(ms < 5000 && (k !== 'handlers' || r === '<r a="1"/>'.repeat(200000)), k + ' in ' + ms.toFixed(0) + ' ms');
+    }
+  });
+
+  await check('L-SAN4 sanitizeMarkup: the parser sees no handler; children before attributes; a <bdi> of one <span>; refusals', async () => {
+    const D = standInDom();
+    const html = s => D.shown(NbLib.sanitizeMarkup(s, 'html', 'o-', D.doc));
+    eq(html('<p class="x" onclick="alert(1)" dir=auto>rich <b>html</b><img src=x onerror="y" alt=a></p>'),
+       '<p dir="auto">rich <b>html</b>a</p>', 'html');
+    eq(D.shown(NbLib.sanitizeMarkup('<svg xmlns="http://www.w3.org/2000/svg" onload="x"><rect h:onclick="y" width="2"/></svg>',
+                                    'svg', 'o-', D.doc)), '<svg><rect width="2"></rect></svg>', 'svg');
+    eq(D.parsed.filter(s => /\son/i.test(s)), [], 'handlers the parser saw');
+    // the attributes of an element are set when its children are in it
+    D.log.length = 0;
+    html('<p dir=auto title=t>a<b>b</b></p>');
+    const at = (...e) => D.log.findIndex(x => J(x) === J(e));
+    assert(at('set', 'p', 'dir') > at('append', 'p', 'b') && at('set', 'p', 'title') > at('append', 'p', 'b') &&
+           at('append', 'b', '#text') >= 0 && at('append', '#frag', 'p') > at('set', 'p', 'dir'), 'the order ' + J(D.log));
+    eq(html('<bdi dir=rtl>a<b>b</b></bdi>x'), '<bdi dir="rtl"><span>a<b>b</b></span></bdi>x', 'a <bdi>');
+    eq(html('<span data-nb-bdi="">a</span><i data-nb-dir="ltr">b</i>'), '<bdi><span>a</span></bdi><i dir="ltr">b</i>',
+       'what tidyHtml writes of a <bdi> and dir, as written');
+    // (a parsed body: dir and data-nb-dir, the first one is kept)
+    const body = D.parse('<!doctype html><html><head></head><body><i dir="rtl" data-nb-dir="ltr">c</i><i data-nb-dir="ltr" dir="rtl">d</i>',
+                         'text/html').body;
+    eq(D.shown(NbLib.rebuildHtml(body, 'o-', 2000, D.doc)), '<i dir="rtl">c</i><i dir="ltr">d</i>', 'rebuildHtml');
+    let e = null;
+    try { NbLib.sanitizeMarkup('<div>'.repeat(5000), 'html', 'o-', D.doc); } catch (x) { e = x.message; }
+    eq(e, 'the HTML nests more than 4096 elements deep', 'too deep');
+  });
+}
+
+// A stand-in DOM, enough for renderMarkdown, sanitizeMarkup and
+// rebuildHtml in node: the elements its document makes log what is
+// done to them (log: ['append', parent, child] and ['set', element,
+// attribute], by local name), and its DOMParser reads markup as
+// tidyHtml and dropHandlers write it (closed by end tags, quoted
+// values), and keeps what it was given (parsed).
+function standInDom() {
+  const SVG_NS = 'http://www.w3.org/2000/svg', HTML_NS = 'http://www.w3.org/1999/xhtml';
+  const XLINK_NS = 'http://www.w3.org/1999/xlink';
+  const log = [], parsed = [];
+  const name = n => n.nodeType === 1 ? n.localName : n.nodeType === 3 ? '#text' : '#frag';
+  class Node {
+    constructor(doc, type, localName, ns, value) {
+      Object.assign(this, { ownerDocument: doc, nodeType: type, localName, namespaceURI: ns, nodeValue: value });
+      this.childNodes = [];
+      this.parentNode = null;
+      this.attrs = [];
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() { const p = this.parentNode; return (p && p.childNodes[p.childNodes.indexOf(this) + 1]) || null; }
+    get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+    get children() { return this.childNodes.filter(c => c.nodeType === 1); }
+    get firstElementChild() { return this.children[0] || null; }
+    get nextElementSibling() { const s = this.parentNode ? this.parentNode.children : []; return s[s.indexOf(this) + 1] || null; }
+    appendChild(c) {
+      if (c.nodeType === 11) { for (const k of [...c.childNodes]) this.appendChild(k); return c; }
+      c.remove();
+      c.parentNode = this;
+      this.childNodes.push(c);
+      if (this.ownerDocument.logs) log.push(['append', name(this), name(c)]);
+      return c;
+    }
+    remove() { const p = this.parentNode; if (p) { p.childNodes.splice(p.childNodes.indexOf(this), 1); this.parentNode = null; } }
+    get attributes() {
+      return this.attrs.map(([n, value]) => ({ name: n, localName: n.slice(n.indexOf(':') + 1), value,
+                                               namespaceURI: /^xlink:/.test(n) ? XLINK_NS : null }));
+    }
+    getAttribute(n) { const a = this.attrs.find(a => a[0] === n); return a ? a[1] : null; }
+    hasAttribute(n) { return this.getAttribute(n) !== null; }
+    setAttribute(n, v) {
+      if (this.ownerDocument.logs) log.push(['set', name(this), n]);
+      const a = this.attrs.find(a => a[0] === n);
+      if (a) a[1] = String(v); else this.attrs.push([n, String(v)]);
+    }
+    removeAttribute(n) { this.attrs = this.attrs.filter(a => a[0] !== n); }
+    get id() { return this.getAttribute('id') || ''; }
+    set id(v) { this.setAttribute('id', v); }
+    get textContent() { return this.nodeType === 3 ? this.nodeValue : this.childNodes.map(c => c.textContent).join(''); }
+    set textContent(t) { this.childNodes = []; this.appendChild(this.ownerDocument.createTextNode(t)); }
+    querySelectorAll(sel) {
+      const ok = { '*': () => true, use: e => e.localName === 'use', '[id]': e => e.hasAttribute('id'),
+                   'a[href^="#"]': e => e.localName === 'a' && /^#/.test(e.getAttribute('href') || '') }[sel];
+      if (!ok) throw new Error('the stand-in DOM has no selector ' + sel);
+      const r = [];
+      (function walk(n) { for (const c of n.children) { if (ok(c)) r.push(c); walk(c); } })(this);
+      return r;
+    }
+  }
+  function makeDoc(logs) {
+    const doc = {
+      logs,
+      createElement: t => new Node(doc, 1, t, HTML_NS),
+      createElementNS: (ns, t) => new Node(doc, 1, t, ns),
+      createTextNode: t => new Node(doc, 3, null, null, String(t)),
+      createDocumentFragment: () => new Node(doc, 11, null, null),
+      getElementsByTagName: () => [],
+    };
+    return doc;
+  }
+  const decode = s => s.replace(/&(lt|gt|amp|quot);/g, (_, e) => ({ lt: '<', gt: '>', amp: '&', quot: '"' })[e]);
+  const TOKEN = /<!--[\s\S]*?-->|<!doctype[^>]*>|<\/([^\s\/>]+)\s*>|<([^\s\/>!?]+)((?:\s+[^\s=\/>]+(?:\s*=\s*(?:"[^"]*"|'[^']*'))?)*)\s*(\/?)>|([^<]+)/yi;
+  function parse(src, type) {
+    parsed.push(src);
+    const xml = type !== 'text/html', d = makeDoc(false), top = d.createDocumentFragment(), stack = [top];
+    let body = null;
+    TOKEN.lastIndex = 0;
+    while (TOKEN.lastIndex < src.length) {
+      const at = TOKEN.lastIndex, m = TOKEN.exec(src);
+      if (!m) throw new Error('the stand-in parser cannot read ' + J(src.slice(at, at + 40)));
+      const cur = stack[stack.length - 1];
+      if (m[5] !== undefined) cur.appendChild(d.createTextNode(decode(m[5])));
+      else if (m[1]) { const i = stack.map(name).lastIndexOf(m[1].toLowerCase()); if (i > 0) stack.length = i; }
+      else if (m[2]) {
+        const t = xml ? m[2] : m[2].toLowerCase();
+        if (!xml && /^(html|head|body)$/.test(t)) { if (t === 'body') stack.push(body = d.createElement('body')); continue; }
+        const attrs = [...m[3].matchAll(/([^\s=\/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/g)]
+          .map(([, a, v1, v2]) => [xml ? a : a.toLowerCase(), decode(v1 !== undefined ? v1 : v2 || '')]);
+        const xmlns = (attrs.find(a => a[0] === 'xmlns') || [])[1];
+        const ns = xml ? xmlns || cur.namespaceURI : t === 'svg' || cur.namespaceURI === SVG_NS ? SVG_NS : HTML_NS;
+        const el = d.createElementNS(ns, t);
+        el.attrs = attrs;
+        cur.appendChild(el);
+        if (!m[4] && (xml || !/^(br|col|hr|img|wbr)$/.test(t))) stack.push(el);
+      }
+    }
+    return xml ? Object.assign(d, { documentElement: top.firstElementChild }) : Object.assign(d, { body });
+  }
+  const doc = makeDoc(true);
+  doc.defaultView = { DOMParser: class { parseFromString(s, type) { return parse(s, type); } } };
+  // the markup of a fragment, attributes in the order set
+  const shown = f => f.childNodes.map(n => n.nodeType === 3 ? n.nodeValue : '<' + n.localName +
+    n.attrs.map(([a, v]) => ' ' + a + '="' + v + '"').join('') + '>' + shown(n) + '</' + n.localName + '>').join('');
+  return { doc, log, parsed, parse, shown };
 }
 
 async function partK() {

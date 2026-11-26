@@ -1821,6 +1821,48 @@ async function runBrowser(name) {
            'css ' + J(r.css));
   });
 
+  // HTML reaches the parser only as tidyHtml writes it again (so that it
+  // sees no handler, which Chromium reports to the CSP even in an inert
+  // document): what the page shows of it is what it would show of the
+  // markup itself; a <bdi> and dir are set after their children, the
+  // children of a <bdi> in a <span>; what nests too deep is refused, and
+  // the output says so
+  await check(P + 'notebook: HTML is tidied before it is parsed; <bdi> and dir; too deep is refused', async () => {
+    const r = await page.evaluate(() => {
+      const L = window.ChickenNotebookLib;
+      const shown = f => { const d = document.createElement('div'); d.appendChild(f); return d.innerHTML; };
+      const raw = s => shown(L.rebuildHtml(new DOMParser().parseFromString('<!doctype html><html><head></head><body>' + s,
+                                                                         'text/html').body, 't-', 2000, document));
+      const same = ['<p>a<p>b', '<ul><li>a<li>b</ul>', '<table><tr><td>1<td>2<tr><td>3</table>', '<b><i>x</b>y</i>',
+        '<a href="https://call-cc.org/"><a>x', '<div/>x', 'x</p>y', '<br></br>', '<dl><dt>a<dd>b</dl>', '<ruby>a<rt>b</ruby>',
+        '<svg><rect/><g><path d="M0 0h1"/></g></svg>z', '<details open><summary>s</summary>d</details>', '<p>1 < 2 & 3 > 2</p>',
+        '<p dir=rtl>x</p><bdi dir=ltr id=b>y<b>z</b></bdi>', '<span title="a&quot;b" lang=en>q</span><foo>w</foo>'];
+      const differ = same.filter(s => raw(s) !== shown(L.sanitizeMarkup(s, 'html', 't-'))).map(s => s + ' -> ' + raw(s) +
+                                                                                             ' / ' + shown(L.sanitizeMarkup(s, 'html', 't-')));
+      const bdi = shown(L.sanitizeMarkup('<bdi dir=rtl>a<b>b</b></bdi><p dir=auto>c</p>', 'html', 'b-'));
+      const t = performance.now();
+      const box = document.createElement('div');
+      box.appendChild(L.sanitizeMarkup('<bdi>' + '<span dir=auto>t</span>'.repeat(20000) + '</bdi>' +
+                                       '<p dir=auto>' + '<b>t</b>'.repeat(20000), 'html', 'w-'));
+      document.body.appendChild(box);
+      box.getBoundingClientRect();
+      const ms = Math.round(performance.now() - t);
+      box.remove();
+      let deep = null;
+      try { L.sanitizeMarkup('<div>'.repeat(5000), 'html', 'd-'); } catch (e) { deep = e.message; }
+      return { differ, bdi, ms, deep };
+    });
+    assert(!r.differ.length, 'shown otherwise when tidied: ' + r.differ.join('; '));
+    assert(r.bdi === '<bdi dir="rtl"><span>a<b>b</b></span></bdi><p dir="auto">c</p>', 'bdi ' + r.bdi);
+    assert(r.ms < 1000, 'a <bdi> and a dir=auto <p> of 20000 children each in ' + r.ms + ' ms');
+    assert(r.deep === 'the HTML nests more than 4096 elements deep', 'too deep: ' + r.deep);
+    const i = await nbEval('(import notebook)\n(show (html (apply string-append (vector->list (make-vector 5000 "<div>")))))\n(show (html "<b>after</b>"))');
+    const out = await page.$$eval(`#nb-cells > li:nth-child(${i + 1}) .nb-out > *`, l => l.map(e => e.className + ':' + e.textContent));
+    assert(await nbStatus(i) === 'ok' && out.join('|') ===
+           'nb-note bad:Could not show the text/html output: the HTML nests more than 4096 elements deep|nb-rich:after',
+           'the output of a cell: ' + out.join('|'));
+  });
+
   await check(P + 'notebook: command mode keys', async () => {
     const a = await nbNew('(+ 10 1)');
     await nbNew('(+ 10 2)');
