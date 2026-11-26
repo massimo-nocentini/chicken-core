@@ -660,7 +660,7 @@ _/        _/    _/    _/    _/        _/  _/    _/        _/    _/_/
       and JavaScript).  The kernel is csi running
       "-e (##webnb#kernel)" (emscripten/webnb.scm): the page posts
       requests to a mailbox in C and reads events as JSON lines on
-      file descriptor 3 (emscripten/web/nb-kernel.js).  Of the
+      file descriptor 3 (emscripten/webui/web/nb-kernel.js).  Of the
       settings' csi arguments it takes the "-:" runtime options,
       -R, -I, -K, -D, -no-feature, -w, -i, -r7rs-syntax and
       -no-parentheses-synonyms; settings apply after "Restart".
@@ -668,7 +668,7 @@ _/        _/    _/    _/    _/        _/  _/    _/        _/    _/_/
       "Saved" in the REPL's toolbar (or Ctrl+S there) and, in the
       notebook, More, "Save in this browser…" and "Saved
       notebooks…" keep named copies of the console session and of
-      notebooks in the browser's IndexedDB (emscripten/web/
+      notebooks in the browser's IndexedDB (emscripten/webui/web/opt/
       session-store.js and sessions.js), with Open, Rename, Delete
       (with Undo), Download and Import.  A console session keeps
       its transcript (up to 2,000,000 characters, the end), the
@@ -973,7 +973,7 @@ _/        _/    _/    _/    _/        _/  _/    _/        _/    _/_/
     that no file is where another has its directory, compiles every
     WebAssembly module (whatever its name: load takes one for an
     extension) and checks its imports as wasm-package.js does (the
-    two share emscripten/web/package-check.js), against the exports
+    two share emscripten/webui/web/opt/package-check.js), against the exports
     and imports of the page's own csi module, by name and kind, and
     the address type of the linker's globals.  Any problem refuses
     the whole package before a single file reaches an interpreter:
@@ -1212,9 +1212,9 @@ _/        _/    _/    _/    _/        _/  _/    _/        _/    _/_/
     WASM_ARCH), the saved states' tests tests/wasm/sessions-harness.js,
     tests/wasm/roundtrip-harness.js (the notebooks and sessions an
     older page saved, in tests/wasm/saved-data, load and are written
-    again as they were), tests/wasm/neutral-check.js (the page's
-    scripts shared with other engines name nothing of CHICKEN's but
-    what its allow-list keeps), and an eggs lane:
+    again as they were), emscripten/webui/tests/neutral-check.js (the
+    page's scripts shared with other engines name nothing of CHICKEN's
+    but what its allow-list keeps), and an eggs lane:
     it builds csi and the REPL again, in tests-run/eggs-build of the
     build directory, with the test eggs of tests/wasm/eggs, and runs
     tests/wasm-eggs.sh (node csi, programs compiled with csc-wasm,

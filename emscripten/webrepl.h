@@ -32,9 +32,9 @@
  * (webrepl_post); WAITING keeps meaning "Scheme reads stdin"; PAUSED:
  * the printer of a lazy stream waits for a command (webrepl_lazy);
  * AWAITING: js-await (webjs.scm) waits for a promise.  These and the
- * commands below are web/states.js's for JavaScript, and the Scheme
+ * commands below are webui/web/states.js's for JavaScript, and the Scheme
  * units define those they use (notebook-harness.js checks that they
- * agree); web/PROTOCOL.md describes the protocol. */
+ * agree); webui/PROTOCOL.md describes the protocol. */
 enum { WEBREPL_RUNNING = 0, WEBREPL_WAITING = 1, WEBREPL_BUSY = 2,
        WEBREPL_EXITED = 3, WEBREPL_SLEEPING = 4, WEBREPL_IDLE = 5,
        WEBREPL_PAUSED = 6, WEBREPL_AWAITING = 7 };

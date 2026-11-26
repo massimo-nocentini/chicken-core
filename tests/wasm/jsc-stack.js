@@ -27,8 +27,9 @@
 //
 // MODULE_DIR holds the wasm32 chicken-repl.{js,wasm} and
 // chicken-compiler.{js,wasm} (the page's, or build-wasm/web/wasm32 with
-// WASM_WEB_ARCHS="wasm64 wasm32"); REPL_DRIVER is
-// emscripten/web/repl-driver.js (states.js, beside it, is loaded too).
+// WASM_WEB_ARCHS="wasm64 wasm32"); REPL_DRIVER is the page's
+// repl-driver.js, build-wasm/web/repl-driver.js (states.js, beside it,
+// is loaded too).
 // jsc is JavaScriptCore's shell (WebKit's
 // Tools/Scripts/generate-bundle --bundle=jsc makes one, macOS has it in
 // JavaScriptCore.framework).  Safari and every iOS browser run the page's

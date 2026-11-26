@@ -93,8 +93,13 @@
  * stderr once csi is ready. */
 
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./js-lexer.js'), require('./states.js'));
-  else {
+  if (typeof module === 'object' && module.exports) {
+    // (in node a script is beside this one, where the page is built,
+    // or in the source tree's emscripten/webui)
+    const near = f => require(['', '../webui/web/', '../webui/web/opt/'].map(d => __dirname + '/' + d + f)
+                                .find(p => require('fs').existsSync(p)) || './' + f);
+    module.exports = factory(near('js-lexer.js'), near('states.js'));
+  } else {
     const W = root.WasmWeb || {};
     root.ChickenReplDriver = factory(W.JsLexer, W.States);
   }

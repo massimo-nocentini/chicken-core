@@ -65,7 +65,7 @@
 ;
 ; Events ("ev"): csirc, hello, start, display, clear, lazy-open,
 ; lazy-item, lazy-end, done, async-start, async-done, pong and
-; bad-request; web/nb-kernel.js, the page's client, documents them.
+; bad-request; webui/web/nb-kernel.js, the page's client, documents them.
 ;
 ; A cell is read whole first: if it is incomplete (an unterminated
 ; list or string, a stray ")", a dotted tail at its end, a quote or

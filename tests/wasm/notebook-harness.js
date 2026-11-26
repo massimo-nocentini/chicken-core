@@ -76,9 +76,10 @@ const pageHtml = eggsOnly ? null : fs.readFileSync(path.join(webDir, 'index.html
 const { arch, sub } = eggsOnly ? { arch: undefined, sub: '' } : moduleArch(pageHtml);
 const packageDir = (process.argv.find(a => /^--package=/.test(a)) || '').slice(10);
 const createChickenRepl = require(path.join(webDir, sub, 'chicken-repl.js'));
-// the page's scripts in the source tree, by name: the one place that
-// knows where they are
-const webSrc = f => path.join(__dirname, '..', '..', 'emscripten', 'web', f);
+// the page's scripts in the source tree, by name, its own or those it
+// shares (emscripten/webui): the one place that knows where they are
+const webSrc = f => ['web', 'webui/web', 'webui/web/opt'].map(d => path.join(__dirname, '..', '..', 'emscripten', d, f))
+                       .find(p => fs.existsSync(p)) || path.join(__dirname, '..', '..', 'emscripten', 'web', f);
 const Driver = require(webSrc('repl-driver.js'));
 const Kernel = require(webSrc('nb-kernel.js'));
 const Lexer = require(webSrc('js-lexer.js'));

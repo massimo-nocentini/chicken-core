@@ -73,8 +73,8 @@
 // As a module (tests): parseModule(bytes), readPackage(dir, {abi, arch}).
 //
 // The checks of side modules (and of a file's path) are those of
-// web/package-check.js, which the page (web/packages.js) makes too, before
-// it writes a package's files; an SDK has it beside this file.
+// webui/web/opt/package-check.js, which the page (web/packages.js) makes
+// too, before it writes a package's files; an SDK has it beside this file.
 
 'use strict';
 const fs = require('fs');
@@ -85,9 +85,9 @@ const crypto = require('crypto');
 const program = 'wasm-package';
 
 // the checks of side modules, shared with the page (packages.js): in
-// web/ of the source tree, beside this file in an SDK
+// webui/web/opt/ of the source tree, beside this file in an SDK
 const { Failure, fail, parseModule, isModule, checkModules, checkPath, checkPaths, SAFE } = require(
-  [path.join(__dirname, 'package-check.js'), path.join(__dirname, 'web', 'package-check.js')]
+  [path.join(__dirname, 'package-check.js'), path.join(__dirname, 'webui', 'web', 'opt', 'package-check.js')]
     .find(f => fs.existsSync(f)) || path.join(__dirname, 'package-check.js'));
 
 // ---- command line

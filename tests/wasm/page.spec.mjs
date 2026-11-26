@@ -105,9 +105,11 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
 // is the page as "make wasm WASM_WEB_PACKAGE_ORIGINS=<that origin>"
 // would make it.
 const packageDir = path.resolve(process.env.PACKAGE_DIR || path.join(webDir, '..', 'tests-run', 'packages', 'wasm-test-eggs'));
-// the page's scripts in the source tree, by name: the one place that
-// knows where they are
-const webSrc = f => path.join(path.dirname(new URL(import.meta.url).pathname), '..', '..', 'emscripten', 'web', f);
+// the page's scripts in the source tree, by name, its own or those it
+// shares (emscripten/webui): the one place that knows where they are
+const srcTree = path.join(path.dirname(new URL(import.meta.url).pathname), '..', '..', 'emscripten');
+const webSrc = f => ['web', 'webui/web', 'webui/web/opt'].map(d => path.join(srcTree, d, f))
+                       .find(p => fs.existsSync(p)) || path.join(srcTree, 'web', f);
 // the data an older page saved (roundtrip-harness.js reads it again)
 const savedData = f => path.join(path.dirname(new URL(import.meta.url).pathname), 'saved-data', f);
 const PC = require(webSrc('package-check.js'));

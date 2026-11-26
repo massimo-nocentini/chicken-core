@@ -61,9 +61,10 @@ function moduleArch(html) {
 const { arch, sub } = moduleArch(fs.readFileSync(path.join(webDir, 'index.html'), 'utf8'));
 const modDir = path.join(webDir, sub);
 const createChickenRepl = require(path.join(modDir, 'chicken-repl.js'));
-// the page's scripts in the source tree, by name: the one place that
-// knows where they are
-const webSrc = f => path.join(__dirname, '..', '..', 'emscripten', 'web', f);
+// the page's scripts in the source tree, by name, its own or those it
+// shares (emscripten/webui): the one place that knows where they are
+const webSrc = f => ['web', 'webui/web', 'webui/web/opt'].map(d => path.join(__dirname, '..', '..', 'emscripten', d, f))
+                       .find(p => fs.existsSync(p)) || path.join(__dirname, '..', '..', 'emscripten', 'web', f);
 const Driver = require(webSrc('repl-driver.js'));
 const { RUNNING, WAITING, BUSY, EXITED, SLEEPING, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } =
   require(webSrc('states.js'));

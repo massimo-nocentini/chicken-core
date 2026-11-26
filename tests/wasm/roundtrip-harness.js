@@ -47,16 +47,18 @@
 // "<new-id>".  The error fields of other engines (saved-data/
 // notebook-error-union.json), which the older page dropped, are only
 // reported.  Each module is read from WEB_DIR (build-wasm/web) when it
-// has it, else from emscripten/web.  Other arguments are ignored.
+// has it, else from the source tree (emscripten/web or
+// emscripten/webui).  Other arguments are ignored.
 // Exits with status 1 if any case fails.
 
 'use strict';
 const fs = require('fs');
 const path = require('path');
 
-// the page's scripts in the source tree, by name: the one place that
-// knows where they are
-const webSrc = f => path.join(__dirname, '..', '..', 'emscripten', 'web', f);
+// the page's scripts in the source tree, by name, its own or those it
+// shares (emscripten/webui): the one place that knows where they are
+const webSrc = f => ['web', 'webui/web', 'webui/web/opt'].map(d => path.join(__dirname, '..', '..', 'emscripten', d, f))
+                       .find(p => fs.existsSync(p)) || path.join(__dirname, '..', '..', 'emscripten', 'web', f);
 // a script, by name: WEB_DIR's when it has it, else the source tree's
 const webDir = process.argv[2] ? path.resolve(process.argv[2]) : null;
 const fromWeb = f => (webDir && fs.existsSync(path.join(webDir, f)) ? path.join(webDir, f) : webSrc(f));

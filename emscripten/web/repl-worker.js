@@ -25,7 +25,7 @@
  */
 
 /* The page (repl.js) owns one worker per csi session.  Messages
- * (PROTOCOL.md, beside this file, describes the whole protocol):
+ * (emscripten/webui/PROTOCOL.md describes the whole protocol):
  *
  *   page -> worker   init {args, csirc, files, sliceMs, wasmModule},
  *                    input {text, eof}, interrupt, lazy {cmd}, ack {bytes},
