@@ -46,7 +46,8 @@ Using it
                 ,l name.so, or import them).
   Notebook      code and Markdown cells, Scheme syntax-highlighted; Shift+Enter
                 runs a cell and moves on, Ctrl+Enter runs it in place, Run all /
-                Stop / Restart kernel.  (import notebook) gives rich output:
+                Stop / Restart kernel (a cell that does not end within 3 s of
+                Stop restarts it).  (import notebook) gives rich output:
                 html, svg, markdown, table, image.  Saved in the browser;
                 export (.scm, .json, or .html: a static page with no scripts)
                 and import (.scm, .json) from More.

@@ -30,12 +30,15 @@
  * history, Stop, uploads and settings.  No dependencies but states.js
  * (the run states and lazy commands) and engine-page.js (what it knows
  * of csi: its prompt, its arguments and .csirc, the page's names and
- * texts), loaded before it.
+ * texts), loaded before it: without either, the console says so and
+ * does not start.
  *
  * - The .wasm is compiled once here and handed to every csi worker, so
  *   Restart only instantiates.
  * - Output is buffered and rendered once per animation frame, then acked
- *   to the worker (which pauses csi above 1 MB unacked).
+ *   to the worker (which pauses csi above 1 MB unacked).  A hidden page
+ *   gets no frames: it acks output as it comes, and keeps only what the
+ *   terminal would show of it.
  * - Stop always posts "interrupt".  If the worker then stays silent for
  *   3 s while evaluating (a long primitive that never yields), it is
  *   terminated and a fresh one started.
@@ -71,6 +74,16 @@
 (function () {
   'use strict';
 
+  // Without states.js or engine-page.js (a page script that did not
+  // load) the console cannot start: it says so in place of the loading
+  // text, as the notebook does (notebook.js)
+  if (!window.ChickenWebStates || !window.ChickenEnginePage) {
+    document.getElementById('term').textContent =
+      '; a page script did not load (states.js / engine-page.js). Reload the page.';
+    document.getElementById('status').dataset.state = 'error';
+    document.getElementById('status-text').textContent = 'unavailable';
+    return;
+  }
   // the worker's states, and the commands of its lazy messages
   const { RUNNING, WAITING, BUSY, EXITED, SLEEPING, PAUSED, AWAITING, LAZY_NEXT, LAZY_GO, LAZY_PAUSE } =
     window.ChickenWebStates;
@@ -326,6 +339,7 @@
   // ---- terminal output
 
   let pending = [];                     // [{cls, text}] not yet rendered
+  let pendingChars = 0;                 // and their characters
   let ackChars = 0;                     // worker output rendered, not yet acked
   let rendering = 0;
   let lines = 0, chars = 0;
@@ -341,18 +355,52 @@
   function emit(cls, text, fromWorker) {
     if (!text) return;
     if (cls !== 'sys') tail = (tail + text).slice(-64);
+    pendingChars += text.length;
     const last = pending[pending.length - 1];
     if (last && last.cls === cls) {
       last.text += text;
       // what render() would trim at once (pieces of a large write come
       // in many messages a frame)
-      if (last.text.length > TERM_CHARS) last.text = last.text.slice(-TERM_CHARS);
+      if (last.text.length > TERM_CHARS) {
+        pendingChars -= last.text.length - TERM_CHARS;
+        last.text = last.text.slice(-TERM_CHARS);
+      }
     } else pending.push({ cls, text });
     if (fromWorker) ackChars += text.length;
+    // a hidden page gets no frames: ack now, and keep what the terminal
+    // would show of it
+    if (document.hidden) {
+      ack();
+      if (pendingChars > TERM_CHARS + 65536) trimPending();
+    }
     if (!rendering) rendering = requestAnimationFrame(render);
   }
+  // the worker output rendered (on a hidden page, received) acked
+  function ack() {
+    if (ackChars && worker) worker.postMessage({ type: 'ack', bytes: ackChars });
+    ackChars = 0;
+  }
+  // drops the oldest output not rendered yet, beyond TERM_CHARS
+  function trimPending() {
+    let excess = pendingChars - TERM_CHARS;
+    while (excess > 0 && pending.length) {
+      const first = pending[0];
+      if (first.text.length <= excess && pending.length > 1) {
+        pending.shift();
+        pendingChars -= first.text.length;
+        excess -= first.text.length;
+        continue;
+      }
+      const cut = Math.min(excess, first.text.length);
+      first.text = first.text.slice(cut);
+      pendingChars -= cut;
+      excess = 0;
+    }
+  }
   function note(text) {                 // a page message on a line of its own
-    const lastText = pending.length ? pending[pending.length - 1].text : term.textContent;
+    // (the text that says the interpreter is loading is no output)
+    const lastText = pending.length ? pending[pending.length - 1].text
+      : term.querySelector('.loading') ? '' : term.textContent;
     emit('sys', (lastText && !lastText.endsWith('\n') ? '\n' : '') + text + '\n');
   }
   // the prompt again, after output that came while csi waited at it
@@ -376,8 +424,12 @@
 
   function render() {
     rendering = 0;
+    if (!pending.length && !ackChars) return;
+    // (the text that says the interpreter is loading stays until there
+    // is output: a tab switch renders nothing, and the return above
+    // already keeps it then)
     const loading = term.querySelector('.loading');
-    if (loading) loading.remove();
+    if (loading && pending.length) loading.remove();
     const stick = term.scrollHeight - term.scrollTop - term.clientHeight < 40;
     const frag = document.createDocumentFragment();
     for (const { cls, text } of pending) {
@@ -395,13 +447,11 @@
       frag.appendChild(node);
     }
     pending = [];
+    pendingChars = 0;
     term.appendChild(frag);
     trim();
     if (stick) term.scrollTop = term.scrollHeight;
-    if (ackChars && worker) {
-      worker.postMessage({ type: 'ack', bytes: ackChars });
-    }
-    ackChars = 0;
+    ack();
   }
 
   function trim() {
@@ -445,13 +495,21 @@
     }
   }
 
+  // Empties the terminal, but for the prompt that csi waits at
   function clearTerm() {
     pending = [];
+    pendingChars = 0;
     term.textContent = '';
     lines = chars = 0;
-    if (worker && ackChars) worker.postMessage({ type: 'ack', bytes: ackChars });
-    ackChars = 0;
+    ack();
+    if (atPrompt()) {
+      tail = '';
+      emit('out', lastPrompt, false);
+    }
   }
+  // A page being hidden acks the output it has: no frame renders it now
+  // (and what comes while it is hidden, emit acks)
+  document.addEventListener('visibilitychange', () => { if (document.hidden) ack(); });
 
   // ---- status
 
@@ -530,6 +588,14 @@
       return WebAssembly.compile(await r.arrayBuffer());
     })();
   }
+  function replModule() {               // of the build chosen, compiled once
+    if (!replModuleP) {
+      const p = compileWasm(DIR + E.wasmName + Q);
+      replModuleP = p;
+      p.catch(() => { if (replModuleP === p) replModuleP = null; });
+    }
+    return replModuleP;
+  }
 
   const uploads = new Map();            // name -> Uint8Array, resent on every spawn
   let unavailable = null;               // why nothing can run (set at start), or null
@@ -550,7 +616,11 @@
     promptUp = false;
     lazy = false;
     lazyControls();
-    for (const r of reqs.values()) r.reject(new Error('the interpreter was restarted'));
+    for (const r of reqs.values()) {
+      const e = new Error('the interpreter was restarted');
+      e.restarted = true;               // (an upload is then written by the next spawn)
+      r.reject(e);
+    }
     reqs.clear();
     ackChars = 0;
   }
@@ -586,9 +656,10 @@
     setStatus('loading');
     let mod;
     try {
-      mod = await (replModuleP || (replModuleP = compileWasm(DIR + E.wasmName + Q)));
+      // (one that failed is compiled again by the next call: a newer one,
+      // the notebook's say, is kept)
+      mod = await replModule();
     } catch (e) {
-      replModuleP = null;
       if (g === gen) fatal('; could not load ' + DIR + E.wasmName + ': ' + ((e && e.message) || e) + '\n; ' + HTTP_HINT);
       return;
     }
@@ -770,7 +841,9 @@
   function restart() {
     if (unavailable) return;            // also from Settings
     render();
-    if (term.textContent) note('; restarting…');
+    kill();                             // first: its note (a replay stopped) goes before this one
+    // (not over the text that says the interpreter is loading)
+    if (term.textContent && !term.querySelector('.loading')) note('; restarting…');
     spawn();
   }
 
@@ -778,6 +851,10 @@
     if (!worker || !alive || replay) return;
     const atP = state === WAITING && atPrompt();
     if (atP && !confirm('End session?')) return;
+    // An EOF may end the session: at a prompt, or one that waits in
+    // stdin while csi runs (or after an incomplete form) until its
+    // reader gets it.  One that answers a read ends that read only, and
+    // csi goes on: the next input says so (submit, replayStep).
     eofSent = true;
     promptUp = false;
     worker.postMessage({ type: 'input', text: '', eof: true });
@@ -811,6 +888,7 @@
     draft = '';
     const atP = state === WAITING && atPrompt();    // (before the echo, which goes in tail)
     promptUp = false;
+    eofSent = false;                    // (an EOF before it answered a read)
     emit('in', text + '\n');
     render();
     term.scrollTop = term.scrollHeight;
@@ -902,25 +980,38 @@
   // ---- uploads (button and drag and drop)
 
   const uploadHooks = [];               // ChickenPage.onUpload (the notebook)
+  // {names, failed}: the files stored (every interpreter gets them, the
+  // notebook's too), and those that could not be read, [{name, reason}]
   async function uploadFiles(files) {
-    if (unavailable) return;            // nothing could load them
+    const names = [], failed = [];
+    if (unavailable) return { names, failed };      // nothing could load them
     let stored = false;
     for (const f of files) {
       const name = f.name.replace(/^.*[\\/]/, '') || 'upload';
       let data;
       try { data = new Uint8Array(await f.arrayBuffer()); }
-      catch (e) { note('; could not read ' + name + ': ' + e.message); continue; }
+      catch (e) {
+        const reason = String((e && e.message) || e);
+        note('; could not read ' + name + ': ' + reason);
+        failed.push({ name, reason });
+        continue;
+      }
       uploads.set(name, data);
+      names.push(name);
       if (!stored) { stored = true; consoleGen++; }
       for (const hook of uploadHooks) { try { hook(name, data); } catch (e) { /* the hook's problem */ } }
       try {
         if (worker && ready) await request({ type: 'writeFile', path: HOME + name, data });
         else if (worker) worker.postMessage({ type: 'writeFile', id: ++reqId, path: HOME + name, data });
+        // (with no worker, the next spawn writes it from uploads)
         note('; uploaded ' + name + ' (' + data.length + ' bytes) — load it with ,l ' + name);
       } catch (e) {
-        note('; upload of ' + name + ' failed: ' + e.message);
+        // the file is in uploads, which every new interpreter is given
+        if (e.restarted) note('; uploaded ' + name + ' (' + data.length + ' bytes), for the new interpreter — load it with ,l ' + name);
+        else note('; upload of ' + name + ' failed: ' + e.message);
       }
     }
+    return { names, failed };
   }
   $('upload-btn').addEventListener('click', () => $('upload').click());
   $('upload').addEventListener('change', e => {
@@ -935,12 +1026,27 @@
       consoleBox.classList.add('drop');
     }
   });
-  consoleBox.addEventListener('dragleave', () => consoleBox.classList.remove('drop'));
+  consoleBox.addEventListener('dragleave', e => {
+    if (!consoleBox.contains(e.relatedTarget)) consoleBox.classList.remove('drop');
+  });
   consoleBox.addEventListener('drop', e => {
     consoleBox.classList.remove('drop');
     if (!e.dataTransfer || !e.dataTransfer.files.length) return;
     e.preventDefault();
     uploadFiles([...e.dataTransfer.files]);
+  });
+  // A file dropped anywhere else would make the browser open it in place
+  // of the page, and the sessions would be lost: such a drop is refused.
+  // (The drop targets, the console and the notebook, cancel the events
+  // first.)
+  const hasFiles = e => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+  document.addEventListener('dragover', e => {
+    if (!hasFiles(e) || e.defaultPrevented) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'none';
+  });
+  document.addEventListener('drop', e => {
+    if (hasFiles(e) && !e.defaultPrevented) e.preventDefault();
   });
 
   // ---- settings
@@ -1266,6 +1372,7 @@
   function applySession(meta, checked, opts) {
     const s = checked.data;
     replay = null;                      // (the worker goes below)
+    promptUp = false;                   // (clearTerm keeps no prompt: the transcript replaces it all)
     clearTerm();
     for (const [cls, text] of SS.stripTrailingPrompt(s.transcript)) emit(cls, text, false);
     if (s.transcriptCut && !s.transcript.length) note('; its transcript was not saved');
@@ -1337,11 +1444,11 @@
     if (r.i >= r.n) { finishReplay(); return; }
     const e = r.list[r.i++];
     promptUp = false;
-    if (e.eof) {
+    if (e.eof) {                        // (one that answered a read: see sendEof)
       ilog.addEof();
       worker.postMessage({ type: 'input', text: '', eof: true });
-      eofSent = true;
     } else {
+      eofSent = false;
       ilog.add(e.t, e.k === 'p');
       worker.postMessage({ type: 'input', text: e.t + '\n', eof: false });
     }
@@ -1427,14 +1534,6 @@
 
   // ---- the page API for notebook.js
 
-  function replModule() {               // of the build chosen
-    if (!replModuleP) {
-      const p = compileWasm(DIR + E.wasmName + Q);
-      replModuleP = p;
-      p.catch(() => { if (replModuleP === p) replModuleP = null; });
-    }
-    return replModuleP;
-  }
   window.ChickenPage = Object.freeze({
     Q, ARCH, EH, HOME, HTTP_HINT, BUILD, store, settings, touch,
     BUILDS,                             // [{arch, eh, dir}] the page has
@@ -1447,7 +1546,7 @@
     engine: E,                          // engine-page.js's
     uploads,                            // name -> Uint8Array
     onUpload(f) { uploadHooks.push(f); },
-    uploadFiles,
+    uploadFiles,                        // (files) -> Promise<{names, failed}>
     openSettings() { $('settings-btn').click(); },
     // saved states (sessions.js): the console's and the notebook's providers
     provideSaves(kind, provider) { saveProviders.set(kind, provider); },

@@ -22,13 +22,15 @@
  * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
  * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  * POSSIBILITY OF SUCH DAMAGE.
+ */
 
 /* UMD: a CommonJS module in node (tests), the global ChickenNotebookKernel
  * in the page (after states.js).  No DOM: it only needs a Worker-like
  * object running repl-worker.js.
  *
  *   const k = ChickenNotebookKernel.create({
- *     createWorker,   () => Worker-like (postMessage, terminate, onmessage, onerror)
+ *     createWorker,   () => Worker-like (postMessage, terminate, onmessage, onerror,
+ *                     onmessageerror)
  *     getModule,      () => Promise<WebAssembly.Module> (optional)
  *     init,           () => the engine's fields of the worker's init
  *                     message: for csi, {args, csirc} (engine-page.js's
@@ -37,11 +39,16 @@
  *                     null)
  *     files,          () => [{path, data}] written before the kernel starts
  *     sliceMs,        () => time slice in ms (optional)
- *     watchdogMs,     a Stop not answered for this long kills the kernel (3000)
+ *     watchdogMs,     what a Stop is for must end within this long, or the
+ *                     kernel is killed (3000)
+ *     watchdogCapMs,  output extends that, up to this long after the
+ *                     Stop (10000)
  *     stopOnError,    a cell that does not end "ok" or "reset" cancels the
  *                     queue (true)
  *     schedule,       f => run f soon; acks are batched per call (default
- *                     requestAnimationFrame, else setTimeout 0)
+ *                     the next animation frame while the page is
+ *                     visible, or 250 ms should none come, else
+ *                     setTimeout 0)
  *     onCell(cellId, ev), onState(state, info), onLog(kind, text) });
  *
  * The kernel is a csi of its own, "csi -n -e (##webnb#kernel)" (see
@@ -72,8 +79,22 @@
  * queue.  A display has a size when its data was too large to send
  * (the page shows no more than 4 MB, states.js's DISPLAY_MAX): the
  * number of characters, and data is empty.  done.status is ok, error,
- * incomplete, interrupted or reset (from the kernel), or killed, exited
- * or crashed (the kernel went away).
+ * incomplete, interrupted or reset (from the kernel), or killed
+ * (reason: unresponsive, restart or disposed), exited (code) or crashed
+ * (message), when the kernel went away; its other fields are those
+ * above, of the types above, whatever else the kernel's done has.
+ *
+ * Every event is untrusted (a cell can write them too): one that is no
+ * object with a string "ev" is logged, and events are routed strictly
+ * by rid.  A display or clear event reaches the current cell only when
+ * the rid is its own and its start came, or the cell of the innermost
+ * attributed call running (below) when the rid is that call's; a
+ * display of a null rid (.csirc's) is logged, and any other is a
+ * protocol error.  A lazy event reaches only the current cell, when the
+ * rid is its own and its start came, and is a protocol error otherwise
+ * (a callback's too).  A done of another rid than the current cell's
+ * is logged and ignored: it does not end the cell.  What the client
+ * logs of an event is clipped to 200 characters.
  *
  * A value of the cell that is a lazy stream is shown as it arrives
  * (webnb.scm): lazy events with op "open" (a stream begins, sid, an
@@ -87,7 +108,9 @@
  * off, starting, idle, busy, sleeping, input (the cell reads stdin),
  * paused (a lazy stream waits for lazy()), awaiting (js-await waits for
  * a promise; Stop interrupts it), dead (exited, crashed or killed;
- * the next run() respawns it) or unavailable; lazy is whether a lazy
+ * the next run() respawns it) or unavailable (the kernel could not
+ * start: no module, or the worker failed or crashed before it was
+ * ready; a cell in flight ends crashed); lazy is whether a lazy
  * stream is being shown (also lazyShown); callback (also the getter)
  * is whether a callback runs while no cell does: the state is then
  * busy, sleeping or awaiting, and Stop interrupts it, with the watchdog
@@ -99,6 +122,22 @@
  * interval, from running.  lazy(cmd) pauses the lazy stream
  * (LAZY_PAUSE), or, when paused, gets its next element (LAZY_NEXT) or
  * lets it go on (LAZY_GO).
+ *
+ * Stop posts the worker's interrupt and arms a hard deadline: what it
+ * is for (the cell, or the callback) must end within watchdogMs.  The
+ * worker's state messages do not extend it (a kernel that catches the
+ * interrupt goes on slicing, and reports each slice); output does, by
+ * watchdogMs each time, up to watchdogCapMs after the Stop, so that
+ * what the cell does on its way out can print.  A second Stop does not
+ * extend it.  Then the worker is terminated, the cell ends killed
+ * (reason: unresponsive), the callbacks running get async done killed,
+ * and a fresh kernel is started.
+ *
+ * Output is credit based (repl-worker.js): the client acks what it
+ * receives once per schedule() call; the acks of a kernel that was
+ * killed meanwhile are dropped, and the next kernel's are its own.
+ * The worker's messages are handled in the order they came, and its
+ * error after those that came before it.
  *
  * writeFile(path, data) and writeFiles([{path, data}]) write into the
  * running kernel's file system (creating directories), if there is
@@ -123,19 +162,30 @@
   // after input, how long the stdin box waits for the kernel to read again
   const INPUT_HIDE_MS = 250;
 
-
   const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
   const reasonOf = e => String((e && (e.reason || e.message)) || e || 'unknown error');
-  const noErrorResult = {
+  // (a fresh one each time: the page may change what it gets)
+  const noErrorResult = () => ({
     text: 'Error: the cell ended without reporting a result',
     kind: [], location: null, form: null, line: null, chain: [],
-  };
+  });
+  const isCount = n => Number.isInteger(n) && n >= 0;
+  const clip = (s, n) => (s.length > n ? s.slice(0, n) + '...' : s);
+
+  // Run f soon: at the next animation frame while the page is visible
+  // (also when it goes hidden before that frame), else at once
+  function defaultSchedule(f) {
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    if (hidden || typeof requestAnimationFrame !== 'function') { setTimeout(f, 0); return; }
+    let done = false;
+    const once = () => { if (!done) { done = true; f(); } };
+    requestAnimationFrame(once);
+    setTimeout(once, 250);
+  }
 
   function create(opts) {
-    const o = Object.assign({ watchdogMs: 3000, stopOnError: true }, opts);
-    const schedule = o.schedule ||
-      (typeof requestAnimationFrame === 'function' ? f => requestAnimationFrame(() => f())
-                                                   : f => setTimeout(f, 0));
+    const o = Object.assign({ watchdogMs: 3000, watchdogCapMs: 10000, stopOnError: true }, opts);
+    const schedule = o.schedule || defaultSchedule;
     const call = (f, ...a) => { try { if (f) f(...a); } catch (e) { console.error(e); } };
     const onCell = (id, ev) => call(o.onCell, id, ev);
     const log = (kind, text) => call(o.onLog, kind, text);
@@ -152,7 +202,13 @@
       if (f) f(err);
     }
     let carry = '', ackBytes = 0, ackPending = false;
-    let watchdog = null, disposed = false;
+    // the worker's messages in order, each run once the one before is done
+    let tasks = [], running = false;
+    // the Stop watchdog: when the Stop was, the deadline, and the cell
+    // it was for (null: a callback, then stopDepth is the number of
+    // callbacks running at the Stop)
+    let watchdog = null, stopAt = 0, deadline = 0, stopFor = null, stopDepth = 0;
+    let disposed = false;
     // the cell of each rid sent to this kernel; the callbacks running
     // ({rid, cellId}, innermost last); a callback runs (a state other
     // than IDLE with no cell)
@@ -174,7 +230,8 @@
     function kill() {
       gen++;                            // later messages of this worker are ignored
       if (w) { try { w.terminate(); } catch (e) { /* gone */ } }
-      w = null; ready = false; hello = false; carry = ''; ackBytes = 0; lazy = false;
+      w = null; ready = false; hello = false; carry = ''; ackBytes = 0; ackPending = false; lazy = false;
+      tasks = [];
       ridCell = new Map(); frames = []; idleBusy = false;
       disarm();
     }
@@ -200,15 +257,19 @@
     }
 
     // the current cell ends; FIELDS from the kernel's done or synthesized
+    // (only those of a done are taken, of their types)
     function finish(fields, fromKernel) {
       const cur = current;
       current = null;
       disarm();
       showInput(cur, false);
-      const ev = Object.assign({ type: 'done', count: cur.count, ms: null,
-                                 wallMs: Math.round(now() - cur.t0), values: null,
-                                 error: null, module: null }, fields);
-      delete ev.ev; delete ev.rid;
+      const ev = { type: 'done', status: String(fields.status), count: cur.count, ms: null,
+                   wallMs: Math.round(now() - cur.t0), values: null, error: null, module: null };
+      if (isCount(fields.ms)) ev.ms = fields.ms;
+      if (Array.isArray(fields.values)) ev.values = fields.values.map(String);
+      if (fields.error && typeof fields.error === 'object') ev.error = fields.error;
+      if (typeof fields.module === 'string') ev.module = fields.module;
+      for (const k of ['code', 'reason', 'message']) if (fields[k] !== undefined) ev[k] = fields[k];
       onCell(cur.cellId, ev);
       cur.resolve(ev);
       if (fromKernel && ev.status !== 'ok' && ev.status !== 'reset' && o.stopOnError)
@@ -235,13 +296,14 @@
           if (g !== gen || disposed) return;
           const worker = o.createWorker();
           w = worker;
-          worker.onmessage = e => { if (g === gen) message(e.data); };
+          worker.onmessage = e => { if (g === gen) receive(e.data, g); };
           worker.onerror = e => {
             if (g !== gen) return;
             if (e && e.preventDefault) e.preventDefault();
             const why = reasonOf(e);
-            if (ready) gone('crashed', why); else unavailable(why);
+            order(g, () => { if (ready) gone('crashed', why); else unavailable(why); });
           };
+          worker.onmessageerror = () => { if (g === gen) log('protocol', 'a message of the worker could not be decoded'); };
           worker.postMessage(Object.assign({}, get(o.init, null), {
             type: 'init', files: get(o.files, []), sliceMs: get(o.sliceMs, undefined), wasmModule,
           }));
@@ -250,8 +312,11 @@
       return p;
     }
 
+    // (also a cell in flight ends, and the callbacks running, as in gone)
     function unavailable(why) {
+      closeFrames('killed');
       kill();
+      if (current) finish({ status: 'crashed', message: why });
       setState('unavailable', why);
       cancelQueue('kernel unavailable');
       settleStart({ reason: why });
@@ -271,21 +336,46 @@
       if (!wasHello) settleStart({ reason: why });
     }
 
+    // A message of the worker: its output is acked and extends the
+    // watchdog at once, and everything is then handled in order
+    function receive(m, g) {
+      if (!m || typeof m !== 'object') return;
+      if (m.type === 'output') {
+        ack(String(m.text || '').length, g);
+        if (watchdog) extend();
+      }
+      order(g, () => message(m));
+    }
+
+    function ack(n, g) {
+      ackBytes += n;
+      if (ackPending) return;
+      ackPending = true;
+      schedule(() => {
+        if (g !== gen) return;          // (kill() forgot them)
+        ackPending = false;
+        if (ackBytes) post({ type: 'ack', bytes: ackBytes });
+        ackBytes = 0;
+      });
+    }
+
+    // Run f after the tasks before it, of the worker of generation g
+    // (a page's callback may make the worker report while one runs)
+    function order(g, f) {
+      tasks.push(() => { if (g === gen) f(); });
+      if (running) return;
+      running = true;
+      while (tasks.length) {
+        const t = tasks.shift();
+        try { t(); } catch (e) { console.error(e); }
+      }
+      running = false;
+    }
+
     function message(m) {
-      if (watchdog) arm();              // any sign of life
       switch (m.type) {
       case 'ready': ready = true; break;
       case 'output':
-        ackBytes += m.text.length;
-        if (!ackPending) {
-          ackPending = true;
-          const g = gen;
-          schedule(() => {
-            ackPending = false;
-            if (g === gen && ackBytes) post({ type: 'ack', bytes: ackBytes });
-            ackBytes = 0;
-          });
-        }
         if (m.fd === 3) events(m.text);
         else {
           const name = m.fd === 2 ? 'stderr' : 'stdout', top = frames[frames.length - 1];
@@ -300,7 +390,8 @@
         break;
       case 'state': lazy = !!m.lazy && !!current; workerState(m.state); break;
       case 'exit': gone('exited', m.code); break;
-      case 'crash': gone('crashed', m.message); break;
+      // (before ready: the kernel could not start, as for a worker error)
+      case 'crash': if (ready) gone('crashed', m.message); else unavailable(String(m.message)); break;
       }
     }
 
@@ -315,6 +406,7 @@
       if (!current) {                   // a callback runs, until IDLE
         if (st === IDLE) {
           idleBusy = false;
+          disarmIfIdle();
           setState('idle');
           pump();
         } else {
@@ -326,7 +418,7 @@
       if (!current.started) return;
       if (st === IDLE) {                // impossible: done precedes IDLE
         log('protocol', 'the kernel went idle without reporting the end of the cell');
-        finish({ status: 'error', error: noErrorResult }, true);
+        finish({ status: 'error', error: noErrorResult() }, true);
         setState('idle');
         pump();
         return;
@@ -347,21 +439,23 @@
       onCell(cur.cellId, { type: 'input', waiting: on });
     }
 
+    // (an event is an object, not an array, with a string "ev")
     function events(text) {
       const lines = (carry + text).split('\n');
       carry = lines.pop();
       for (const line of lines) {
         if (!line) continue;
         let ev;
-        try { ev = JSON.parse(line); } catch (e) { log('protocol', line); continue; }
-        if (ev && typeof ev === 'object') event(ev); else log('protocol', line);
+        try { ev = JSON.parse(line); } catch (e) { log('protocol', 'not JSON: ' + clip(line, 200)); continue; }
+        if (ev && typeof ev === 'object' && !Array.isArray(ev) && typeof ev.ev === 'string') event(ev);
+        else log('protocol', 'not an event: ' + clip(line, 200));
       }
     }
 
     function display(ev) {
-      const d = { type: 'display', mime: String(ev.mime), data: String(ev.data),
+      const d = { type: 'display', mime: String(ev.mime), data: ev.data == null ? '' : String(ev.data),
                   id: ev.id == null ? null : String(ev.id) };
-      if (Number.isInteger(ev.size) && ev.size >= 0) d.size = ev.size;
+      if (isCount(ev.size)) d.size = ev.size;
       return d;
     }
 
@@ -386,17 +480,19 @@
       return l;
     }
 
+    const ridText = ev => clip(String(ev.rid), 40) + ', current ' + (current ? current.rid : 'none');
     function checkRid(ev) {
-      if (!current || ev.rid !== current.rid)
-        log('protocol', ev.ev + ' for rid ' + ev.rid + ', current ' + (current ? current.rid : 'none'));
+      if (!current || ev.rid !== current.rid) log('protocol', ev.ev + ' for rid ' + ridText(ev));
     }
+    // whether EV is the current cell's, which started
+    const ofCurrent = ev => !!current && ev.rid === current.rid && current.started;
 
     function event(ev) {
       switch (ev.ev) {
       case 'hello':
         if (hello && current) {         // the kernel started over under a cell
           log('protocol', 'hello during a cell');
-          finish({ status: 'error', error: noErrorResult }, true);
+          finish({ status: 'error', error: noErrorResult() }, true);
         }
         hello = true;
         info = { proto: ev.proto, version: ev.version };
@@ -410,7 +506,11 @@
         break;
       case 'start':
         checkRid(ev);
-        if (current && ev.rid === current.rid) current.started = true;
+        if (current && ev.rid === current.rid) {
+          current.started = true;
+          // (the kernel took the request: a callback a Stop was for ended)
+          if (stopFor !== current) disarm();
+        }
         break;
       case 'display':
       case 'clear': {
@@ -419,29 +519,32 @@
           if (top.cellId != null)
             onCell(top.cellId, ev.ev === 'clear' ? { type: 'clear', async: true } : Object.assign(display(ev), { async: true }));
           else if (ev.ev !== 'clear') logDisplay(ev);
-        } else if (current) {
-          if (ev.rid !== current.rid) checkRid(ev);
+        } else if (ofCurrent(ev)) {
           onCell(current.cellId, ev.ev === 'clear' ? { type: 'clear' } : display(ev));
         } else if (ev.rid == null) {    // .csirc: no cell to show it in
           if (ev.ev !== 'clear') logDisplay(ev);
-        } else log('protocol', ev.ev + ' outside a cell' + (ev.mime ? ' (' + ev.mime + ')' : ''));
+        } else if (!current) {
+          log('protocol', ev.ev + ' outside a cell' + (ev.mime != null ? ' (' + clip(String(ev.mime), 100) + ')' : ''));
+        } else log('protocol', ev.ev + ' for rid ' + ridText(ev) + (current.started ? '' : ' (not started)'));
         break;
       }
       case 'async-start': {
         const cellId = ridCell.has(ev.rid) ? ridCell.get(ev.rid) : null;
         frames.push({ rid: ev.rid, cellId });
-        if (cellId === null) log('protocol', 'async-start for unknown rid ' + ev.rid);
+        if (cellId === null) log('protocol', 'async-start for unknown rid ' + clip(String(ev.rid), 40));
         else onCell(cellId, { type: 'async', op: 'start' });
         emitState();
         break;
       }
       case 'async-done': {
-        if (!frames.some(f => f.rid === ev.rid)) { log('protocol', 'async-done for rid ' + ev.rid + ' without its start'); break; }
+        const rid = clip(String(ev.rid), 40);
+        if (!frames.some(f => f.rid === ev.rid)) { log('protocol', 'async-done for rid ' + rid + ' without its start'); break; }
         let f;
-        while ((f = frames.pop()).rid !== ev.rid) log('protocol', 'async-done for rid ' + ev.rid + ' inside rid ' + f.rid);
-        const status = String(ev.status), error = ev.error || null;
+        while ((f = frames.pop()).rid !== ev.rid) log('protocol', 'async-done for rid ' + rid + ' inside rid ' + clip(String(f.rid), 40));
+        const status = String(ev.status), error = ev.error && typeof ev.error === 'object' ? ev.error : null;
         if (f.cellId !== null) onCell(f.cellId, { type: 'async', op: 'done', status, error });
-        else if (status === 'error' && error) log('stderr', String(error.text) + '\n');
+        else if (status === 'error' && error) log('stderr', String(error.text || 'Error') + '\n');
+        disarmIfEnded();
         emitState();
         pump();
         break;
@@ -450,30 +553,31 @@
       case 'lazy-item':
       case 'lazy-end':
         if (!current) { log('protocol', ev.ev + ' outside a cell'); break; }
-        if (ev.rid !== current.rid) checkRid(ev);
+        if (!ofCurrent(ev)) { log('protocol', ev.ev + ' for rid ' + ridText(ev)); break; }
         onCell(current.cellId, lazyEvent(ev));
         break;
       case 'done':
-        if (!current) { log('protocol', 'done for rid ' + ev.rid + ' without a current cell'); break; }
+        if (!current) { log('protocol', 'done for rid ' + clip(String(ev.rid), 40) + ' without a current cell'); break; }
+        // A done of another rid (one a cell forged, or a stale one)
+        // must not end the cell in flight with someone else's result
+        if (ev.rid !== current.rid) { log('protocol', 'done for rid ' + ridText(ev)); break; }
         lazy = false;
-        checkRidDone(ev);
         finish(ev, true);
         setState('idle');
         pump();
         break;
       case 'pong': break;
       case 'bad-request':
-        log('protocol', 'bad request: ' + ev.text);
+        log('protocol', 'bad request: ' + clip(String(ev.text), 200));
         if (current && !current.started) {      // the cell never starts
-          finish({ status: 'error', error: noErrorResult }, true);
+          finish({ status: 'error', error: noErrorResult() }, true);
           setState('idle');
           pump();
         }
         break;
-      default: log('protocol', JSON.stringify(ev));
+      default: log('protocol', clip(JSON.stringify(ev), 200));
       }
     }
-    function checkRidDone(ev) { if (ev.rid !== current.rid) checkRid(ev); }
 
     // (held while an attributed callback runs, so that Stop can cancel
     // the queue, until its async-done: the kernel then takes the
@@ -499,26 +603,46 @@
 
     // ---- the Stop watchdog
 
-    // Armed by stop() and again by every message: it fires when the
-    // worker sent nothing for watchdogMs, whatever the last state it
-    // reported (a cell's, or a callback's).  A kernel that sleeps reports every 50 ms at least, one
-    // that waits for input answers the interrupt at once, but the slice
-    // that wakes up or gets the input may run into a long primitive
-    // without reporting anything.
+    // Armed by stop(): the current cell, or the callback running, must
+    // end by the deadline, whatever the states the worker reports
+    // meanwhile (a kernel that catches the interrupt goes on slicing;
+    // the slice that wakes up from a sleep or gets the input may run
+    // into a long primitive and report nothing).  Only output extends
+    // it, up to watchdogCapMs after the Stop.  The cell ends (finish),
+    // the callback with its async-done (the kernel may go straight on
+    // to the next call from JavaScript), with the IDLE that follows it
+    // (one attributed to nothing has no async-done), or with the start
+    // of a cell, which the kernel reads only once the callback ended.
     function disarm() { if (watchdog) { clearTimeout(watchdog); watchdog = null; } }
     function arm() {
-      disarm();
+      stopFor = current;
+      if (watchdog) return;             // a second Stop does not extend it
+      stopDepth = frames.length;
+      stopAt = now();
+      deadline = stopAt + o.watchdogMs;
+      wait();
+    }
+    function extend() { deadline = Math.min(Math.max(deadline, now() + o.watchdogMs), stopAt + o.watchdogCapMs); }
+    function wait() {
       watchdog = setTimeout(() => {
         watchdog = null;
         if (!current && !callbackRunning()) return;
-        const why = 'kernel did not respond to Stop and was restarted';
-        closeFrames('killed');
-        kill();
-        if (current) finish({ status: 'killed', reason: 'unresponsive' });
-        cancelQueue('stopped');
-        log('kernel', why);
-        spawn();
-      }, o.watchdogMs);
+        if (now() < deadline) wait(); else expire();
+      }, Math.max(1, Math.ceil(deadline - now())));
+    }
+    // a callback that ended disarms the watchdog that no cell needs
+    function disarmIfIdle() { if (!current && !callbackRunning()) disarm(); }
+    // as does the end of the attributed call running at the Stop
+    function disarmIfEnded() { if (!current && !stopFor && frames.length < stopDepth) disarm(); }
+    function expire() {
+      const why = 'kernel did not respond to Stop and was restarted';
+      disarm();
+      closeFrames('killed');
+      kill();
+      if (current) finish({ status: 'killed', reason: 'unresponsive' });
+      cancelQueue('stopped');
+      log('kernel', why);
+      spawn();
     }
 
     // ---- the API

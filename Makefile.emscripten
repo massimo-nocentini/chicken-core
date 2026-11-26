@@ -626,10 +626,11 @@ endif
 # its ABI (wasm-abi): "ARCH:EH:ABI" each.  @CONNECT@ completes the page's
 # connect-src (WASM_WEB_PACKAGE_ORIGINS).  @CONSOLE_TAB_ID@ and
 # @CONSOLE_PANEL_ID@ are the ids of the console's tab and panel.  The
-# directories of architectures no longer listed go.  The page passes @BUILD@ as ?v= on
-# every URL it loads, so browsers never mix cached files of two builds:
-# the build id alone would not change between rebuilds of an uncommitted
-# tree, hence the checksum, over the modules of every architecture.
+# directories of architectures no longer listed go.  The page passes
+# @BUILD@ as ?v= on every URL it loads, so browsers never mix cached
+# files of two builds: the build id alone would not change between
+# rebuilds of an uncommitted tree, hence the checksum, over the modules
+# of every architecture.
 $(WEB_DIR)/index.html: index.html buildid $(WASM_WEB_CONFIG) \
     $(addprefix $(WEB_DIR)/,$(WEB_ASSETS) $(filter %.js,$(WEB_MODULES))) $(WEB_OTHER_MODULES) \
     $(if $(WASM_ABI),$(WASM_ABI) $(WASM_WEB_OTHER:%=arch-%/$(WASM_ABI)))

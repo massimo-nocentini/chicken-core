@@ -36,11 +36,13 @@
  *   sanitizeMarkup(str, 'html'|'svg', idPrefix, doc?) -> DocumentFragment
  *                                         (throws on markup it refuses)
  *   tidyHtml(str, limits?) -> string      (the markup the parser reads)
- *   dropHandlers(svg) -> string           (without on* attributes)
+ *   dropHandlers(svg) -> string           (without on* attributes, the DOCTYPE,
+ *                                         and namespaces but SVG's)
  *   rebuildHtml(body, idPrefix, budget?, doc?) -> DocumentFragment
  *   MAX_NEST, MAX_WORK                    (what tidyHtml refuses)
  *   toJson(nb) -> string                  fromJson(text) -> {title, created,
- *                                           modified, packages, cells, warnings}
+ *                                           modified, chicken, packages, cells,
+ *                                           warnings}
  *   limitOutputs(outputs, max) -> outputs (as Import keeps them)
  *   newId() -> string                     slug(text) -> string
  *   safeHref(url), safeImageSrc(url) -> the URL to use, or null
@@ -567,19 +569,22 @@
   // a fence takes (a RegExp) is marked data-syn=syn by the first such,
   // and colored by its highlight up to HIGHLIGHT_MAX characters in all,
   // or with lazy left for colorCode().  Without langs no block is
-  // marked; {fence, highlight} is one language, of syn ''
+  // marked; {fence, highlight} is one language, of syn '', and {fence}
+  // without a highlight is lazy (pharo's notebook-lib.js)
   function renderMarkdown(src, doc, idPrefix, opts) {
     const o = opts instanceof Set ? { ids: opts } : opts || {};
     const frag = doc.createDocumentFragment();
     const prefix = idPrefix || '';
     const lines = String(src == null ? '' : src).replace(/\r\n?/g, '\n').split('\n');
-    const langs = (Array.isArray(o.langs) ? o.langs : o.fence ? [{ fence: o.fence, syn: '', highlight: o.highlight }] : [])
+    const one = !Array.isArray(o.langs) && !!o.fence;
+    const lazy = o.lazy || one && typeof o.highlight !== 'function';
+    const langs = (Array.isArray(o.langs) ? o.langs : one ? [{ fence: o.fence, syn: '', highlight: o.highlight }] : [])
       .filter(l => l && l.fence instanceof RegExp && typeof l.syn === 'string');
     blocks(doc, lines, frag, prefix, o.ids instanceof Set ? o.ids : new Set(), 0, { next: new Map(), langs });
     // "#slug" links go to the headings, whose ids carry the prefix
     for (const a of frag.querySelectorAll('a[href^="#"]'))
       a.setAttribute('href', '#' + prefix + a.getAttribute('href').slice(1));
-    if (!o.lazy && langs.length) colorCode(frag, syn => (langs.find(l => l.syn === syn) || {}).highlight);
+    if (!lazy && langs.length) colorCode(frag, syn => (langs.find(l => l.syn === syn) || {}).highlight);
     return frag;
   }
 
@@ -1343,32 +1348,46 @@
   }
 
   // The markup of an SVG without the attributes of event handlers (a name,
-  // or the local part of one, that starts with on), in time linear in it.
-  // rebuild drops them anyway, but Chromium reports each one that a parser
-  // sees as a violation of the page's CSP (script-src-attr), even in an
-  // inert document.  It follows the start tags of well-formed XML; at
-  // anything else (an attribute without a quoted value, an unclosed
-  // comment) it leaves the rest as it is, which the parser rejects, or
-  // whose handlers rebuild drops as before.
+  // or the local part of one, that starts with on), without its DOCTYPE,
+  // and with its namespaces but SVG's, XLink's and XML's renamed, in time
+  // linear in it.  rebuild drops handlers anyway, but Chromium reports
+  // each one that a parser sees as a violation of the page's CSP
+  // (script-src-attr), even in an inert document; and the parser reads
+  // the DOCTYPE's internal subset, whose entities and default attributes
+  // would bring them back (an entity of it is then undefined: the markup
+  // is rejected).  A namespace is the only way to an element of HTML (or
+  // MathML) in the XML document: rebuild drops it (only SVG in SVG), but
+  // the parser would build it first, and Chromium works out the direction
+  // of a dir=auto element or a <bdi> again at each child added to it, in
+  // time quadratic in them (see rebuild).  Renamed ("urn:x-nb-ns:N", one
+  // each), its elements are plain ones, which rebuild drops all the same.
+  // It follows the start tags of well-formed XML; at anything else (an
+  // attribute without a quoted value, an unclosed comment) it leaves the
+  // rest as it is, which the parser rejects; an unclosed DOCTYPE goes
+  // with the rest.
+  const NS_KEPT = new Set([SVG_NS, XLINK_NS, 'http://www.w3.org/XML/1998/namespace', '']);
   function dropHandlers(src) {
     const s = String(src), n = s.length, out = [];
     const ws = c => c === ' ' || c === '\t' || c === '\n' || c === '\r';
     const past = (from, to) => { const e = s.indexOf(to, from); return e < 0 ? -1 : e + to.length; };
-    let from = 0, i = s.indexOf('<');
+    let from = 0, i = s.indexOf('<'), renamed = 0;
     scan: while (i >= 0) {
       if (s.startsWith('<!--', i)) i = past(i + 4, '-->');
       else if (s.startsWith('<![CDATA[', i)) i = past(i + 9, ']]>');
       else if (s.startsWith('<?', i) || s[i + 1] === '/') i = past(i + 2, s[i + 1] === '/' ? '>' : '?>');
-      else if (s[i + 1] === '!') {                 // a doctype: its subset in [], quoted strings
-        let j = i + 2, depth = 0;
-        for (; j < n; j++) {
+      else if (s[i + 1] === '!') {                 // a DOCTYPE, dropped: its subset in [] (with
+        let j = i + 2, depth = 0, end = -1;        // comments and PIs), quoted strings
+        while (j >= 0 && j < n) {
           const c = s[j];
-          if (c === '"' || c === '\'') { j = s.indexOf(c, j + 1); if (j < 0) break; }
-          else if (c === '[') depth++;
-          else if (c === ']') depth--;
-          else if (c === '>' && depth <= 0) break;
+          if (depth > 0 && s.startsWith('<!--', j)) j = past(j + 4, '-->');
+          else if (depth > 0 && s.startsWith('<?', j)) j = past(j + 2, '?>');
+          else if (c === '"' || c === '\'') j = past(j + 1, c);
+          else if (c === '>' && depth <= 0) { end = j + 1; break; }
+          else { if (c === '[') depth++; else if (c === ']') depth--; j++; }
         }
-        i = j < 0 || j >= n ? -1 : j + 1;
+        out.push(s.slice(from, i));
+        from = end < 0 ? n : end;
+        i = end;
       } else {
         let j = i + 1;
         while (j < n && !ws(s[j]) && s[j] !== '/' && s[j] !== '>') j++;
@@ -1389,6 +1408,10 @@
           if (end < 0) break scan;
           const name = s.slice(k, m);
           if (/^on/i.test(name.slice(name.indexOf(':') + 1))) { out.push(s.slice(from, j)); from = end + 1; }
+          else if ((name === 'xmlns' || name.startsWith('xmlns:')) && !NS_KEPT.has(s.slice(q + 1, end))) {
+            out.push(s.slice(from, q + 1), 'urn:x-nb-ns:' + ++renamed);
+            from = end;
+          }
           j = end + 1;
         }
       }
@@ -1664,6 +1687,8 @@
     return {
       title: typeof meta.title === 'string' ? meta.title.slice(0, 200) : '',
       created: cleanDate(meta.created), modified: cleanDate(meta.modified),
+      // the version of CHICKEN whose outputs it has, or null
+      chicken: typeof meta.chicken === 'string' && meta.chicken ? meta.chicken.slice(0, 100) : null,
       packages: cleanPackages(meta.packages),
       cells, warnings,
     };

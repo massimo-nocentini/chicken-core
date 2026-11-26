@@ -763,6 +763,319 @@ async function runBrowser(name) {
     await page.click('#clear');
   });
 
+  await check(P + 'REPL: Ctrl+L and Clear keep the prompt csi waits at; not while it runs', async () => {
+    await evalTo('(define cleared 5)', /#;\d+> $/);
+    for (const how of ['Ctrl+L', 'Clear']) {
+      const prompt = /#;\d+> $/.exec(await term())[0];
+      if (how === 'Ctrl+L') { await page.focus('#line'); await page.keyboard.press('Control+l'); }
+      else await page.click('#clear');
+      await page.waitForFunction(p => document.getElementById('term').textContent === p, prompt, { timeout: 5000 });
+      // the next input follows it, as if typed there
+      await evalTo('cleared', /\n5\n#;\d+> $/);
+      assert(new RegExp('^' + prompt + 'cleared\\n5\\n#;\\d+> $').test(await term()), how + ': ' + JSON.stringify(await term()));
+    }
+    // while csi runs there is no prompt to keep: it comes when csi is done
+    await enter('(begin (sleep 1) (print "late"))');
+    await waitStatus('sleeping', 3000);
+    await page.click('#clear');
+    assert(await term() === '', 'cleared while running: ' + JSON.stringify(await term()));
+    await waitTerm(/^late\n#;\d+> $/, 5000);
+    await waitStatus('ready');
+  });
+
+  // A page in a background tab gets no animation frames, so its output is
+  // never rendered: "frozen" stops the frames, "hidden" also makes the
+  // page hidden as the browser does (document.hidden, visibilitychange),
+  // "visible" restores both and runs the frames held.
+  async function visibility(how) {
+    await page.evaluate(how => {
+      const w = window;
+      if (!w.heldFrames) { w.heldFrames = []; w.realFrame = w.requestAnimationFrame; }
+      const was = document.hidden;
+      if (how === 'visible') {
+        delete document.hidden;
+        delete document.visibilityState;
+        w.requestAnimationFrame = w.realFrame;
+        for (const f of w.heldFrames.splice(0)) w.realFrame.call(w, f);
+      } else {
+        w.requestAnimationFrame = f => w.heldFrames.push(f);
+        if (how === 'hidden') {
+          Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+          Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+        }
+      }
+      if (document.hidden !== was) document.dispatchEvent(new Event('visibilitychange'));
+    }, how);
+  }
+  // 40000 lines, 3.2 MB: the worker pauses csi at 1 MB unacked
+  const flood = '(let loop ((i 0)) (when (< i 40000) (print (make-string 79 #\\y)) (loop (+ i 1))))';
+  async function afterFlood(what) {
+    const t = await term();
+    // (all the lines the terminal keeps: none lost to the trimming)
+    assert(t.length <= 2000100 && t.split('\n').length === 20001, what + ': capped: ' + t.length + ' characters, ' +
+           t.split('\n').length + ' lines');
+    assert(/(\ny{79}){100}\n#;\d+> $/.test(t), what + ': the end of the output and the prompt: ' + JSON.stringify(t.slice(-200)));
+    await page.click('#clear');
+  }
+
+  await check(P + 'REPL: a hidden page acks its output: a program printing in a background tab goes on', async () => {
+    await page.click('#clear');
+    await visibility('hidden');
+    try {
+      await enter(flood);
+      await waitStatus('ready', 60000);
+    } finally { await visibility('visible'); }
+    await waitTerm(/#;\d+> $/);
+    await afterFlood('hidden');
+  });
+
+  // long lines: the terminal is capped by its characters, and keeps all
+  // of them (what a hidden page keeps of its output is counted right)
+  await check(P + 'REPL: a hidden page keeps all the characters the terminal would show of long lines', async () => {
+    await page.click('#clear');
+    await visibility('hidden');
+    try {
+      await enter('(let loop ((i 0)) (when (< i 3200) (print (make-string 999 #\\y)) (loop (+ i 1))))');
+      await waitStatus('ready', 60000);
+    } finally { await visibility('visible'); }
+    await waitTerm(/#;\d+> $/);
+    const t = await term();
+    assert(t.length === 2000000, 'TERM_CHARS of it: ' + t.length);
+    assert(/(\ny{999}){100}\n#;\d+> $/.test(t), 'the end of the output and the prompt: ' + JSON.stringify(t.slice(-200)));
+    await page.click('#clear');
+  });
+
+  await check(P + 'REPL: output not rendered when the page goes hidden is acked then', async () => {
+    await page.click('#clear');
+    // visible but without frames: nothing is rendered, so nothing acked,
+    // and the worker pauses csi
+    await visibility('frozen');
+    try {
+      await enter(flood);
+      await page.waitForTimeout(1500);
+      assert(await status() === 'running', 'paused while nothing is rendered: ' + await status());
+      await visibility('hidden');
+      await waitStatus('ready', 60000);
+    } finally { await visibility('visible'); }
+    await waitTerm(/#;\d+> $/);
+    await afterFlood('frozen, then hidden');
+  });
+
+  await check(P + 'REPL: a hidden page keeps only what the terminal would show of output alternating stdout and stderr', async () => {
+    await page.click('#clear');
+    // stdout and stderr alternate, so every line is an output chunk of its
+    // own and the cap on a chunk bounds nothing: the nodes of the first
+    // frame after it are counted
+    await page.evaluate(() => {
+      const t = document.getElementById('term');
+      window.termFrags = [];
+      t.appendChild = function (n) {
+        window.termFrags.push(n.childNodes.length);
+        return Node.prototype.appendChild.call(this, n);
+      };
+    });
+    try {
+      await visibility('hidden');
+      try {
+        await enter('(let loop ((i 0)) (when (< i 40000) (print (make-string 79 #\\y)) ' +
+                    '(display "e\\n" (current-error-port)) (loop (+ i 1))))');
+        await waitStatus('ready', 120000);
+      } finally { await visibility('visible'); }
+      await waitTerm(/#;\d+> $/);
+    } finally { await page.evaluate(() => { delete document.getElementById('term').appendChild; }); }
+    // 2 MB of it is about 50000 chunks; all of it, 80001
+    const most = Math.max(...await page.evaluate(() => window.termFrags));
+    assert(most < 60000, 'what was not rendered is trimmed: ' + most + ' nodes at once');
+    const t = await term();
+    assert(t.length <= 2000100 && t.split('\n').length === 20001, 'capped: ' + t.length + ' characters, ' +
+           t.split('\n').length + ' lines');
+    assert(/(\ny{79}\ne){100}\n#;\d+> $/.test(t), 'the end of the output and the prompt: ' + JSON.stringify(t.slice(-200)));
+    await page.click('#clear');
+  });
+
+  await check(P + 'REPL: Ctrl+D answering (read-line) ends that read only: a later exit says its code', async () => {
+    await evalTo('(import (chicken io))', /#;\d+> $/);
+    await enter('(read-line)');
+    await waitStatus('waiting');
+    await page.focus('#line');
+    await page.press('#line', 'Control+d');              // (no question: it is not at a prompt)
+    await waitSince(/#!eof\n#;\d+> $/);
+    await waitStatus('ready');
+    await enter('(exit)');
+    await waitStatus('exited');
+    await waitSince(/process exited \(code 0\)/);
+    assert(!/session ended/.test(await since()), 'not the end of the session: ' + await since());
+    await page.click('#notice-restart');
+    await waitStatus('ready', 60000);
+  });
+
+  // an EOF that waits in stdin until csi's reader gets it ends the session
+  await check(P + 'REPL: Ctrl+D while csi runs, or after an incomplete form, ends the session', async () => {
+    for (const [what, input, st] of [['while it runs', '(begin (sleep 2) 42)', 'sleeping'],
+                                     ['after an incomplete form', '(+ 1', 'waiting']]) {
+      await enter(input);
+      await waitStatus(st);
+      await page.focus('#line');
+      await page.press('#line', 'Control+d');            // (no question: it is not at a prompt)
+      await waitStatus('exited');
+      await waitSince(/session ended/);
+      assert(!/process exited/.test(await since()), what + ': ' + await since());
+      await page.click('#notice-restart');
+      await waitStatus('ready', 60000);
+    }
+  });
+
+  await check(P + 'REPL: an upload that a Restart cuts short is for the new interpreter', async () => {
+    // csi in a primitive that does not yield: the worker answers nothing
+    await enter('(define big (expt 7 6000000))');
+    await waitStatus('running');
+    await page.waitForTimeout(300);
+    await page.setInputFiles('#upload', { name: 'race.scm', mimeType: 'text/plain', buffer: Buffer.from('(define race-val 12)\n') });
+    await page.waitForTimeout(500);
+    assert(!/race/.test(await since()), 'not written yet: ' + await since());
+    await page.click('#restart');
+    await waitSince(/; uploaded race\.scm \(21 bytes\), for the new interpreter — load it with ,l race\.scm\n/);
+    assert(!/failed/.test(await since()), 'no failure: ' + await since());
+    await waitStatus('ready', 60000);
+    await evalTo('(begin (load "race.scm") race-val)', /\n12\n/);
+  });
+
+  await check(P + 'REPL: a drag over the console\'s children keeps its highlight; files dropped elsewhere are refused', async () => {
+    const r = await page.evaluate(() => {
+      const box = document.getElementById('console'), bar = document.querySelector('.bar');
+      const files = new DataTransfer();
+      files.items.add(new File(['x'], 'dragged.txt', { type: 'text/plain' }));
+      // whether the page cancelled it
+      const send = (type, target, dt, init) =>
+        !target.dispatchEvent(new DragEvent(type, Object.assign({ dataTransfer: dt, bubbles: true, cancelable: true }, init)));
+      const lit = () => box.classList.contains('drop');
+      const out = {};
+      out.over = [send('dragover', document.getElementById('term'), files), lit()];
+      send('dragleave', box, files, { relatedTarget: document.getElementById('line') });
+      out.child = lit();
+      send('dragleave', box, files, { relatedTarget: bar });
+      out.left = lit();
+      out.elsewhere = [send('dragover', bar, files), files.dropEffect, send('drop', bar, files)];
+      const text = new DataTransfer();
+      text.setData('text/plain', 'x');
+      out.text = [send('dragover', bar, text), send('drop', bar, text)];
+      return out;
+    });
+    assert(JSON.stringify(r.over) === '[true,true]', 'the console takes files: ' + JSON.stringify(r.over));
+    assert(r.child === true, 'still highlighted over a child');
+    assert(r.left === false, 'not once it is left');
+    assert(JSON.stringify(r.elsewhere) === '[true,"none",true]', 'refused elsewhere: ' + JSON.stringify(r.elsewhere));
+    assert(JSON.stringify(r.text) === '[false,false]', 'text left alone: ' + JSON.stringify(r.text));
+    assert(!/dragged/.test(await term()), 'nothing uploaded');
+  });
+
+  await check(P + 'REPL: the Arguments setting quotes as a shell does; a quote left open is a character', async () => {
+    const args = async v => {
+      await page.click('#settings-btn');
+      await page.waitForSelector('#settings[open]');
+      await page.fill('#set-args', v);
+      await mark();
+      await page.click('#settings .actions .btn.primary');
+      await page.waitForFunction(() => !document.getElementById('settings').open);
+    };
+    try {
+      await args(`-e '(print "a  b" (string-length "x y"))'`);
+      await waitStatus('exited', 60000);
+      await waitSince(/\na  b3\n[\s\S]*process exited \(code 0\)/);
+      // a quote left open (in a value saved before quotes meant anything)
+      // is a character: the options after it are kept
+      await args(`-e (print'hi) -e (exit(+(*)41))`);
+      await waitStatus('exited', 60000);
+      await waitSince(/\nhi\n[\s\S]*process exited \(code 42\)/);
+    } finally {
+      await args('');
+      await waitStatus('ready', 60000);
+      await waitTerm(/#;1> $/);
+    }
+  });
+
+  // a page of its own, whose module comes when the check says
+  await check(P + 'REPL: the loading text stays over a tab switch and a Restart; a note before any output starts the terminal', async () => {
+    const f = await context.newPage();
+    let release;
+    const held = new Promise(r => { release = r; });
+    // (a page closed meanwhile takes no answer)
+    await f.route(/chicken-repl\.wasm/, async r => { await held; await r.continue().catch(() => {}); });
+    try {
+      await f.goto(base + 'index.html');
+      const loading = () => f.evaluate(() => (document.querySelector('#term .loading') || {}).textContent || null);
+      assert(await loading() === 'Loading the interpreter…', 'at the start');
+      await f.click('#tab-notebook');
+      await f.click('#tab-repl');
+      await f.waitForTimeout(100);
+      assert(await loading() === 'Loading the interpreter…', 'after a tab switch: ' + JSON.stringify(await f.textContent('#term')));
+      await f.click('#restart');
+      await f.waitForTimeout(100);
+      assert(await loading() === 'Loading the interpreter…' && !/restarting/.test(await f.textContent('#term')),
+             'after Restart: ' + JSON.stringify(await f.textContent('#term')));
+      release();
+      await f.waitForFunction(() => /CHICKEN[\s\S]*#;1> $/.test(document.getElementById('term').textContent), null, { timeout: 60000 });
+      assert(await loading() === null, 'gone with the banner');
+    } finally { release(); await f.close(); }
+    // a module that cannot be had: the note is the first line
+    const g = await context.newPage();
+    await g.route(/chicken-repl\.wasm/, r => r.fulfill({ status: 404, body: 'not found' }));
+    try {
+      await g.goto(base + 'index.html');
+      await g.waitForFunction(() => /could not load/.test(document.getElementById('term').textContent), null, { timeout: 20000 });
+      const t = await g.textContent('#term');
+      assert(/^; could not load \S*chicken-repl\.wasm: /.test(t), 'the note starts the terminal: ' + JSON.stringify(t.slice(0, 80)));
+    } finally { await g.close(); }
+  });
+
+  // a page script that did not load (a deployment from an older list of
+  // files): the console says so in place of the loading text
+  await check(P + 'REPL: without states.js or engine-page.js the console says that a page script did not load', async () => {
+    for (const file of ['states.js', 'engine-page.js']) {
+      const f = await context.newPage();
+      await f.route(new RegExp('/' + file.replace('.', '\\.') + '(\\?|$)'), r => r.fulfill({ status: 404, body: 'not found' }));
+      try {
+        await f.goto(base + 'index.html');
+        await f.waitForFunction(() => /did not load/.test(document.getElementById('term').textContent), null, { timeout: 20000 });
+        const t = await f.textContent('#term');
+        assert(t === '; a page script did not load (states.js / engine-page.js). Reload the page.', file + ': ' + JSON.stringify(t));
+        const st = [await f.$eval('#status', e => e.dataset.state), await f.textContent('#status-text')];
+        assert(st.join() === 'error,unavailable', file + ': status ' + st);
+      } finally { await f.close(); }
+    }
+  });
+
+  await check(P + 'REPL: a module that failed to compile is fetched again once: a newer one is kept', async () => {
+    const f = await context.newPage();
+    // the first fetch (and the fallback after it) fails, once released
+    let n = 0, release;
+    const held = new Promise(r => { release = r; });
+    await f.route(/chicken-repl\.wasm/, async r => {
+      const i = ++n;
+      if (i === 1) await held;
+      await (i <= 2 ? r.fulfill({ status: 404, body: 'not found' }) : r.continue()).catch(() => {});
+    });
+    try {
+      await f.goto(base + 'index.html');
+      // The notebook asks for the module again as soon as the first one
+      // fails, before a Restart pressed meanwhile hears of it: the Restart
+      // fails, and the next one uses the notebook's.
+      await f.evaluate(() => {
+        ChickenPage.replModule().catch(() => {
+          window.newer = ChickenPage.replModule();
+          window.newer.then(() => { window.newerOk = true; }, () => { window.newerOk = false; });
+        });
+      });
+      await f.click('#restart');
+      release();
+      await f.waitForFunction(() => document.getElementById('status').dataset.state === 'error', null, { timeout: 20000 });
+      await f.waitForFunction(() => window.newerOk === true, null, { timeout: 60000 });
+      await f.click('#notice-restart');
+      await f.waitForFunction(() => /#;1> $/.test(document.getElementById('term').textContent), null, { timeout: 60000 });
+      assert(n === 3, 'fetched ' + n + ' times');
+    } finally { release(); await f.close(); }
+  });
+
   // elements sticking out of the viewport, and the page's scroll widths
   const overflow = () => page.evaluate(() => {
     const d = document.documentElement;
@@ -1855,7 +2168,7 @@ async function runBrowser(name) {
   // markup itself; a <bdi> and dir are set after their children, the
   // children of a <bdi> in a <span>; what nests too deep is refused, and
   // the output says so
-  await check(P + 'notebook: HTML is tidied before it is parsed; <bdi> and dir; too deep is refused', async () => {
+  await check(P + 'notebook: HTML is tidied before it is parsed; <bdi> and dir; links; too deep is refused', async () => {
     const r = await page.evaluate(() => {
       const L = window.ChickenNotebookLib;
       const shown = f => { const d = document.createElement('div'); d.appendChild(f); return d.innerHTML; };
@@ -1868,27 +2181,77 @@ async function runBrowser(name) {
       const differ = same.filter(s => raw(s) !== shown(L.sanitizeMarkup(s, 'html', 't-'))).map(s => s + ' -> ' + raw(s) +
                                                                                              ' / ' + shown(L.sanitizeMarkup(s, 'html', 't-')));
       const bdi = shown(L.sanitizeMarkup('<bdi dir=rtl>a<b>b</b></bdi><p dir=auto>c</p>', 'html', 'b-'));
-      const t = performance.now();
-      const box = document.createElement('div');
-      box.appendChild(L.sanitizeMarkup('<bdi>' + '<span dir=auto>t</span>'.repeat(20000) + '</bdi>' +
-                                       '<p dir=auto>' + '<b>t</b>'.repeat(20000), 'html', 'w-'));
-      document.body.appendChild(box);
-      box.getBoundingClientRect();
-      const ms = Math.round(performance.now() - t);
-      box.remove();
+      const links = shown(L.sanitizeMarkup('<a href="https://call-cc.org/">c</a><a href="#f">f</a>', 'html', 'l-'));
+      // the time to show markup (and lay it out), against that of the same
+      // markup without a <bdi> or dir: in time linear in the children,
+      // not quadratic (7 times the other with the attributes set first)
+      const time = s => {
+        const t = performance.now();
+        const box = document.createElement('div');
+        box.appendChild(L.sanitizeMarkup(s, 'html', 'w-'));
+        document.body.appendChild(box);
+        box.getBoundingClientRect();
+        const ms = Math.round(performance.now() - t);
+        box.remove();
+        return ms;
+      };
+      const ms = time('<bdi>' + '<span dir=auto>t</span>'.repeat(40000) + '</bdi>' + '<p dir=auto>' + '<b>t</b>'.repeat(40000));
+      const plainMs = time('<i>' + '<span>t</span>'.repeat(40000) + '</i>' + '<p>' + '<b>t</b>'.repeat(40000));
       let deep = null;
       try { L.sanitizeMarkup('<div>'.repeat(5000), 'html', 'd-'); } catch (e) { deep = e.message; }
-      return { differ, bdi, ms, deep };
+      return { differ, bdi, links, ms, plainMs, deep };
     });
     assert(!r.differ.length, 'shown otherwise when tidied: ' + r.differ.join('; '));
     assert(r.bdi === '<bdi dir="rtl"><span>a<b>b</b></span></bdi><p dir="auto">c</p>', 'bdi ' + r.bdi);
-    assert(r.ms < 1000, 'a <bdi> and a dir=auto <p> of 20000 children each in ' + r.ms + ' ms');
+    assert(r.links === '<a href="https://call-cc.org/" rel="noopener noreferrer" target="_blank">c</a><a href="#l-f">f</a>',
+           'a link out opens apart: ' + r.links);
+    assert(r.ms < 3 * r.plainMs + 300, 'a <bdi> and a dir=auto <p> of 40000 children each in ' + r.ms + ' ms, without them ' +
+           r.plainMs + ' ms');
     assert(r.deep === 'the HTML nests more than 4096 elements deep', 'too deep: ' + r.deep);
     const i = await nbEval('(import notebook)\n(show (html (apply string-append (vector->list (make-vector 5000 "<div>")))))\n(show (html "<b>after</b>"))');
     const out = await page.$$eval(`#nb-cells > li:nth-child(${i + 1}) .nb-out > *`, l => l.map(e => e.className + ':' + e.textContent));
     assert(await nbStatus(i) === 'ok' && out.join('|') ===
            'nb-note bad:Could not show the text/html output: the HTML nests more than 4096 elements deep|nb-rich:after',
            'the output of a cell: ' + out.join('|'));
+  });
+
+  // The parser of an SVG reads no DOCTYPE (its entities and default
+  // attributes would bring handlers back, which Chromium reports as
+  // violations of the page's CSP even in an inert document) and makes no
+  // HTML element (whose <bdi> or dir=auto costs time quadratic in its
+  // children; rebuild drops them anyway)
+  await check(P + 'notebook: an SVG is parsed without its DOCTYPE, and with no HTML in it', async () => {
+    const errs = [];
+    const onMsg = m => { if (m.type() === 'error') errs.push(m.text()); };
+    page.on('console', onMsg);
+    try {
+      const r = await page.evaluate(() => {
+        const L = window.ChickenNotebookLib, NS = 'xmlns="http://www.w3.org/2000/svg"';
+        const shown = s => {
+          try {
+            const d = document.createElement('div');
+            d.appendChild(L.sanitizeMarkup(s, 'svg', 's-'));
+            return d.innerHTML;
+          } catch (e) { return 'refused: ' + e.message; }
+        };
+        const doctype = [`<!DOCTYPE svg [<!ENTITY e "<g onclick='x'/>">]><svg ${NS}>&e;</svg>`,
+                         `<!DOCTYPE svg [<!ATTLIST svg onload CDATA "x">]><svg ${NS}><rect width="2"/></svg>`,
+                         `<!DOCTYPE svg [<!-- ' -->]><svg ${NS} onload="x"><rect width="2"/></svg>`,
+                         `<!DOCTYPE svg [<?pi ' ?>]><svg ${NS} onload="x"><rect width="2"/></svg>`].map(shown);
+        const t = performance.now();
+        const html = shown(`<svg ${NS} xmlns:h="http://www.w3.org/1999/xhtml"><h:bdi>` +
+                           '<h:span dir="auto">t</h:span>'.repeat(20000) + '</h:bdi><h:p dir="auto">' +
+                           '<h:b>t</h:b>'.repeat(20000) + '</h:p><rect width="3"/></svg>');
+        return { doctype, html, ms: Math.round(performance.now() - t) };
+      });
+      await page.waitForTimeout(300);
+      assert(JSON.stringify(r.doctype) === JSON.stringify(['refused: the SVG is not well-formed XML',
+                                                           ...Array(3).fill('<svg><rect width="2"></rect></svg>')]),
+             'with a DOCTYPE: ' + JSON.stringify(r.doctype));
+      assert(!errs.length, 'console errors: ' + JSON.stringify(errs));
+      assert(r.html === '<svg><rect width="3"></rect></svg>', 'HTML in it: ' + r.html);
+      assert(r.ms < 2000, 'a <h:bdi> and a dir=auto <h:p> of 20000 children each in ' + r.ms + ' ms');
+    } finally { page.off('console', onMsg); }
   });
 
   await check(P + 'notebook: command mode keys', async () => {
@@ -2524,11 +2887,15 @@ async function runBrowser(name) {
   });
 
   await check(P + 'saves: transcript only', async () => {
+    // (opened at a prompt: the saved transcript replaces it)
+    await evalTo('(define zz 1)', /#;\d+> $/);
     await savesOpen();
     await page.uncheck('#saves-replay');
     await savesOpenRow('first');
     await waitTerm(/transcript only/);
     await waitStatus('ready', 60000);
+    const t = await term();
+    assert(/^\s*_+,\s+CHICKEN\n/.test(t), 'it starts with the saved transcript: ' + JSON.stringify(t.slice(0, 60)));
     await evalTo('saved-x', /unbound/);
     await evalTo('(call-with-input-file "made.txt" read)', /\nhi\n#;\d+> $/);
     assert(await page.evaluate(() => localStorage.getItem('chicken-repl.saves.replay')) === '0', 'the choice is kept');
@@ -2580,6 +2947,42 @@ async function runBrowser(name) {
     await waitStatus('ready', 20000);
     assert(!await page.isDisabled('#line'), 'input enabled');
     await evalTo('w', /\n3\n#;\d+> $/);
+  });
+
+  await check(P + 'saves: Restart during a replay notes the stop, then restarts', async () => {
+    await savesOpen();
+    await savesOpenRow('slow');
+    await page.waitForFunction(() => /replaying [2-4]\//.test(document.getElementById('status-text').textContent), null, { timeout: 30000 });
+    await mark();
+    await page.click('#restart');
+    await waitStatus('ready', 60000);
+    assert(/^\n?; replay stopped at input \d of 4\n; restarting…\n/.test(await since()), 'the notes: ' + JSON.stringify((await since()).slice(0, 120)));
+  });
+
+  await check(P + 'saves: an EOF run again answers its read: a later exit says its code', async () => {
+    await evalTo('(import (chicken io))', /#;\d+> $/);
+    await enter('(read-line)');
+    await waitStatus('waiting');
+    await page.focus('#line');
+    await page.press('#line', 'Control+d');
+    await waitSince(/#!eof\n#;\d+> $/);
+    await waitStatus('ready');
+    await savesOpen();
+    await savesSave('eof');
+    await savesMsg(/Saved “eof”/);
+    await savesClose();
+    await page.click('#restart');
+    await waitStatus('ready', 60000);
+    await savesOpen();
+    await savesOpenRow('eof');
+    await waitTerm(/ran its 3 inputs again/, 30000);
+    await waitStatus('ready', 30000);
+    await enter('(exit)');
+    await waitStatus('exited');
+    await waitSince(/process exited \(code 0\)/);
+    assert(!/session ended/.test(await since()), 'not the end of the session: ' + await since());
+    await page.click('#notice-restart');
+    await waitStatus('ready', 60000);
   });
 
   await check(P + 'saves: a module prompt counts as ready', async () => {
@@ -3117,6 +3520,382 @@ async function runBrowser(name) {
     await page.waitForFunction(() => document.querySelectorAll('#nb-cells > li').length === 1, null, { timeout: 20000 });
   });
 
+  // A text cell is charged the code of its blocks that it colors, not
+  // its prose; a block left plain (the budget spent, or one larger than
+  // a render colors) is not marked data-syn in the page exported
+  await check(P + 'notebook: Export .html charges a text cell the code it colors only; a block left plain is not marked', async () => {
+    const prose = ('Some prose about nothing much. '.repeat(30) + '\n\n').repeat(650);
+    const fence = '```scheme\n(define (fenced x) (* x 2))\n```\n';
+    const cells = [{ type: 'markdown', source: prose + fence }, { type: 'markdown', source: prose + fence },
+                   { type: 'markdown', source: '```scheme\n' + ';x\n'.repeat(12000) + '```\n' },
+                   { type: 'code', source: '(define after-md 1)' }];
+    assert(cells[0].source.length > 600000 && cells[2].source.length > 32 * 1024, 'sizes');
+    const buf = Buffer.from(JSON.stringify({ format: 'chicken-notebook', version: 1, meta: { title: 'md export' }, cells }));
+    await accepting(() => page.setInputFiles('#nb-file', { name: 'md.json', mimeType: 'application/json', buffer: buf }));
+    await page.waitForFunction(n => document.querySelectorAll('#nb-cells > li').length === n, cells.length, { timeout: 20000 });
+    const [dl] = await Promise.all([page.waitForEvent('download'), menu('Export .html')]);
+    const r = await page.evaluate(t => {
+      const d = new DOMParser().parseFromString(t, 'text/html');
+      return {
+        md: [...d.querySelectorAll('.nb-md pre code')].map(c => !!c.querySelector('span[class^="syn-"]')),
+        code: [...d.querySelectorAll('.nb-code code')].map(c => !!c.querySelector('span[class^="syn-"]')),
+        marked: d.querySelectorAll('[data-syn]').length,
+      };
+    }, fs.readFileSync(await dl.path(), 'utf8'));
+    assert(r.md.join() === 'true,true,false', 'the blocks colored: ' + r.md);
+    assert(r.code.join() === 'true', 'the code cell colored: ' + r.code);
+    assert(r.marked === 0, r.marked + ' blocks marked data-syn');
+    await accepting(() => page.setInputFiles('#nb-file', { name: 'small.scm', mimeType: 'text/plain', buffer: Buffer.from('(+ 1 2)') }));
+    await page.waitForFunction(() => document.querySelectorAll('#nb-cells > li').length === 1, null, { timeout: 20000 });
+  });
+
+  await check(P + 'notebook: Export .json leaves out a "Not run" note, as the autosave does', async () => {
+    const i = await nbNew('(sleep 1) (car 1)');
+    const j = await nbNew('(+ 40 2)');
+    await nbRun(i);
+    await nbRun(j);
+    await nbWait(j, /^cancelled$/, 20000);
+    assert(/Not run: a previous cell failed/.test(await nbOut(j)), 'the note shown: ' + await nbOut(j));
+    const [dl] = await Promise.all([page.waitForEvent('download'), menu('Export .json')]);
+    const doc = JSON.parse(fs.readFileSync(await dl.path(), 'utf8'));
+    const out = src => (doc.cells.find(c => c.source === src) || {}).outputs || [];
+    assert(!out('(+ 40 2)').length, 'the cancelled cell\'s outputs: ' + JSON.stringify(out('(+ 40 2)')));
+    assert(out('(sleep 1) (car 1)').some(o => o.k === 'error'), 'the error kept: ' + JSON.stringify(out('(sleep 1) (car 1)')));
+    await page.waitForTimeout(1000);
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('chicken-repl.notebook')));
+    assert(!(saved.cells.find(c => c.source === '(+ 40 2)').outputs || []).length, 'nor in the autosave');
+  });
+
+  // A page in a background tab gets no animation frames (see
+  // visibility): the notebook renders its output, and the kernel's acks
+  // go, as tasks then; what waited for a frame runs when it is hidden
+  const nbFlood = '(let loop ((i 0)) (when (< i 40000) (print (make-string 79 #\\y)) (loop (+ i 1))))';
+  await check(P + 'notebook: a cell printing in a hidden page goes on: its output is acked and shown', async () => {
+    const i = await nbNew(nbFlood);
+    await visibility('hidden');
+    try {
+      await nbRun(i);
+      await nbWait(i, NB_DONE, 60000);
+    } finally { await visibility('visible'); }
+    assert(await nbStatus(i) === 'ok', 'status ' + await nbStatus(i));
+    const out = await nbOut(i);
+    assert(/omitted/.test(out) && out.length > 1000000 && /y{79}\n$/.test(out), 'the head, a note and the tail: ' + out.length);
+  });
+
+  await check(P + 'notebook: what waits for a frame when the page goes hidden runs then: output shown, kernel acked', async () => {
+    const i = await nbNew('(print "early-out") (sleep 2) (print "late-out")');
+    const j = await nbNew(nbFlood);
+    // visible but without frames: nothing is rendered, nor acked
+    await visibility('frozen');
+    try {
+      await nbRun(i);
+      await page.waitForTimeout(800);
+      assert(!/early-out/.test(await nbOut(i)), 'not shown without a frame: ' + await nbOut(i));
+      await visibility('hidden');
+      await nbOutWait(i, /early-out/, 500);
+      assert(await nbStatus(i) === 'running' && !/late-out/.test(await nbOut(i)), 'shown while it runs: ' + await nbStatus(i));
+      await nbWait(i, NB_DONE, 10000);
+    } finally { await visibility('visible'); }
+    assert(/early-out\nlate-out/.test(await nbOut(i)), 'all of it: ' + await nbOut(i));
+    await visibility('frozen');
+    try {
+      await nbRun(j);
+      await page.waitForTimeout(1500);
+      assert(await nbStatus(j) === 'running', 'paused while nothing is rendered: ' + await nbStatus(j));
+      await visibility('hidden');
+      await nbWait(j, NB_DONE, 60000);
+    } finally { await visibility('visible'); }
+    assert(await nbStatus(j) === 'ok', 'status ' + await nbStatus(j));
+  });
+
+  await check(P + 'notebook: a text cell made code, and a deleted cell restored, show their balance warning', async () => {
+    await page.click('#nb-end-text');
+    const i = (await nbCells()) - 1;
+    await nbSrc(i).fill('(define (unbal x)');
+    await nbSrc(i).press('Escape');
+    await page.keyboard.press('y');
+    await page.waitForFunction(i => document.querySelectorAll('#nb-cells > li')[i].dataset.type === 'code', i);
+    const bal = () => nbCell(i).locator('.nb-bal');
+    assert(await bal().isVisible() && /\S/.test(await bal().textContent()), 'made code: ' + await bal().textContent());
+    const n = await nbCells();
+    await nbCell(i).focus();
+    await page.keyboard.press('d');
+    await page.keyboard.press('d');
+    await page.waitForFunction(n => document.querySelectorAll('#nb-cells > li').length === n - 1, n);
+    await page.keyboard.press('z');
+    await page.waitForFunction(n => document.querySelectorAll('#nb-cells > li').length === n, n);
+    assert(await nbSrc(i).inputValue() === '(define (unbal x)', 'restored at ' + i);
+    assert(await bal().isVisible() && /\S/.test(await bal().textContent()), 'restored: ' + await bal().textContent());
+  });
+
+  await check(P + 'notebook: the More menu skips an item hidden', async () => {
+    const act = () => page.evaluate(() => document.activeElement.dataset.act || document.activeElement.id);
+    await page.$eval('#nb-menu [data-act="add-text"]', b => { b.hidden = true; });
+    try {
+      await page.click('#nb-more');
+      assert(await act() === 'restart-run', 'the first item shown has the focus: ' + await act());
+      await page.keyboard.press('ArrowUp');
+      assert(await act() === 'keys', 'ArrowUp: ' + await act());
+      await page.keyboard.press('ArrowDown');
+      assert(await act() === 'restart-run', 'ArrowDown: ' + await act());
+      await page.keyboard.press('End');
+      assert(await act() === 'keys', 'End: ' + await act());
+      await page.keyboard.press('Home');
+      assert(await act() === 'restart-run', 'Home: ' + await act());
+      await page.keyboard.press('Escape');
+      await page.focus('#nb-more');
+      await page.keyboard.press('ArrowUp');
+      assert(await act() === 'keys', 'ArrowUp on More: ' + await act());
+      await page.keyboard.press('Escape');
+    } finally {
+      await page.$eval('#nb-menu [data-act="add-text"]', b => { b.hidden = false; });
+      if (await page.isVisible('#nb-menu')) await page.click('#nb-more');
+    }
+  });
+
+  await check(P + 'notebook: ? with the shortcuts dialog open opens nothing; the focus goes back to the cell', async () => {
+    // as an engine where showModal() on an open dialog throws
+    await page.evaluate(() => {
+      const show = HTMLDialogElement.prototype.showModal;
+      window.realShowModal = show;
+      HTMLDialogElement.prototype.showModal = function () {
+        if (this.open) throw new DOMException('the dialog is open', 'InvalidStateError');
+        return show.call(this);
+      };
+    });
+    try {
+      await nbCell(0).focus();
+      await page.keyboard.press('?');
+      await page.waitForSelector('#nb-shortcuts[open]');
+      // the key on the cell again (the dialog makes it inert to the keyboard)
+      const errs = await page.evaluate(() => {
+        const r = [], f = e => { r.push(e.message); e.preventDefault(); };
+        addEventListener('error', f);
+        try {
+          document.querySelector('#nb-cells > li').dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }));
+        } finally { removeEventListener('error', f); }
+        return r;
+      });
+      assert(!errs.length, 'errors: ' + errs.join('; '));
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => !document.getElementById('nb-shortcuts').open);
+      assert(await nbCell(0).evaluate(e => e === document.activeElement), 'the focus is on the cell again');
+    } finally {
+      await page.evaluate(() => {
+        HTMLDialogElement.prototype.showModal = window.realShowModal;
+        const d = document.getElementById('nb-shortcuts');
+        if (d.open) d.close();
+      });
+    }
+  });
+
+  await check(P + 'notebook: an upload toasts the files stored; one that could not be read is in a notice', async () => {
+    await page.evaluate(() => {
+      const read = Blob.prototype.arrayBuffer;
+      window.realArrayBuffer = read;
+      Blob.prototype.arrayBuffer = function () {
+        return this.name === 'nbbad.scm' ? Promise.reject(new Error('unreadable here')) : read.call(this);
+      };
+    });
+    const toastText = () => page.textContent('#nb-toast-text');
+    try {
+      await page.setInputFiles('#nb-upload', [{ name: 'nbgood.scm', mimeType: 'text/plain', buffer: Buffer.from('(define nbgood 7)\n') },
+                                               { name: 'nbbad.scm', mimeType: 'text/plain', buffer: Buffer.from('(define nbbad 8)\n') }]);
+      await page.waitForFunction(() => /nbgood\.scm/.test(document.getElementById('nb-toast-text').textContent) &&
+                                 !document.getElementById('nb-toast').hidden);
+      assert(!/nbbad/.test(await toastText()), 'toast: ' + await toastText());
+      await page.waitForFunction(() => !document.getElementById('nb-notice').hidden);
+      assert(await page.textContent('#nb-notice-text') === 'Could not read nbbad.scm: unreadable here.',
+             'notice: ' + await page.textContent('#nb-notice-text'));
+      await page.click('#nb-notice-close');
+      // nothing read: no toast
+      await page.setInputFiles('#nb-upload', { name: 'nbbad.scm', mimeType: 'text/plain', buffer: Buffer.from('x') });
+      await page.waitForFunction(() => !document.getElementById('nb-notice').hidden);
+      await page.waitForTimeout(300);
+      assert(!/nbbad/.test(await toastText()), 'toast: ' + await toastText());
+      await page.click('#nb-notice-close');
+    } finally { await page.evaluate(() => { Blob.prototype.arrayBuffer = window.realArrayBuffer; }); }
+    const i = await nbEval('(load "nbgood.scm") nbgood');
+    assert((await nbValues(i)).join() === '7', 'loaded: ' + await nbOut(i));
+  });
+
+  // ---- the notebook given kernel events made up, and its saves (a context of its own)
+  //
+  // nb-kernel.js's create() is wrapped to keep the notebook's options, so
+  // that a check can give its onCell events no kernel sends today
+  // (values that are no list, an error that is no object, frames with
+  // fields missing, a display of size 0); the notebook's
+  // IntersectionObserver reports nothing by itself (its views stay
+  // unpainted), a check gives it its entries.
+  {
+    const cx = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+    await cx.addInitScript(() => {
+      let K;
+      Object.defineProperty(window, 'ChickenNotebookKernel', {
+        configurable: true, get: () => K,
+        set(k) { K = Object.assign({}, k, { create(o) { window.nbKernelOpts = o; return k.create(o); } }); },
+      });
+      const IO = window.IntersectionObserver;
+      window.IntersectionObserver = function (cb, opts) {
+        if (opts && opts.root && opts.root.id === 'panel-notebook') { window.nbNearby = cb; cb = () => {}; }
+        return new IO(cb, opts);
+      };
+    });
+    const g = await cx.newPage();
+    const what = '[made-up events] ';
+    g.on('console', m => { if (m.type() === 'error') errors.push(what + 'console: ' + m.text()); });
+    g.on('pageerror', e => errors.push(what + 'pageerror: ' + e.message));
+    g.on('worker', w => { if (typeof w.on === 'function') w.on('console', m => { if (m.type() === 'error') errors.push(what + 'worker console: ' + m.text()); }); });
+    const KEY = 'chicken-repl.notebook', KEPT = KEY + '.unreadable';
+    const stored = k => g.evaluate(k => localStorage.getItem(k), k);
+    // the title edited (its tab need not be shown): a save follows
+    const editTitle = t => g.evaluate(t => {
+      const e = document.getElementById('nb-title');
+      e.value = t;
+      e.dispatchEvent(new Event('input'));
+    }, t);
+    // the page loaded again with SAVE as its autosave (and KEPT kept)
+    async function startWith(save, kept) {
+      await g.evaluate(([k, s, kk, v]) => {
+        localStorage.clear();
+        localStorage.setItem(k, s);
+        if (v != null) localStorage.setItem(kk, v);
+      }, [KEY, save, KEPT, kept]);
+      await g.reload();
+    }
+    await g.goto(base + 'index.html');
+
+    await check(P + 'notebook: a save made before the kernel started keeps the version its outputs are from', async () => {
+      const doc = { format: 'chicken-notebook', version: 1, meta: { title: 'versioned', chicken: '9.9.9-saved' },
+                    cells: [{ type: 'code', source: '(+ 1 2)', count: 1, outputs: [{ k: 'value', text: '3' }] }] };
+      await startWith(JSON.stringify(doc));
+      assert(await g.$eval('#nb-status', e => e.dataset.state) === 'off', 'no kernel');
+      await editTitle('versioned again');
+      await g.waitForFunction(k => /versioned again/.test(localStorage.getItem(k)), KEY, { timeout: 5000 });
+      const meta = JSON.parse(await stored(KEY)).meta;
+      assert(meta.chicken === '9.9.9-saved', 'saved with ' + meta.chicken);
+    });
+
+    await check(P + 'notebook: a save it cannot read is kept aside; autosave goes on', async () => {
+      const bad = '{"format": "chicken-notebook", "cells": "from a later version"}';
+      await startWith(bad);
+      const notice = await g.textContent('#nb-notice-text');
+      assert(/could not be read.*A copy of the save is kept in this browser/.test(notice), 'notice: ' + notice);
+      assert(await stored(KEPT) === bad, 'kept');
+      // loaded again before any edit: the same save, kept already
+      assert(await stored(KEY) === bad, 'the autosave is left as it was');
+      await g.reload();
+      const again = await g.textContent('#nb-notice-text');
+      assert(/could not be read.*A copy of the save is kept in this browser/.test(again), 'notice when loaded again: ' + again);
+      assert(await stored(KEPT) === bad, 'kept once');
+      await editTitle('after unreadable');
+      await g.waitForFunction(k => /after unreadable/.test(localStorage.getItem(k)), KEY, { timeout: 5000 });
+      assert(await stored(KEPT) === bad, 'still kept');
+      await g.click('#tab-notebook');
+      const [dl] = await Promise.all([g.waitForEvent('download'), g.click('#nb-notice-action')]);
+      assert(fs.readFileSync(await dl.path(), 'utf8') === bad, 'Download it: the save');
+    });
+
+    await check(P + 'notebook: a save it can neither read nor keep holds autosave until it is replaced', async () => {
+      const bad = '{"format": "chicken-notebook", "cells": "newer"}', older = 'an older unreadable save';
+      await startWith(bad, older);
+      await g.click('#tab-notebook');
+      const notice = () => g.textContent('#nb-notice-text');
+      assert(/could not be read.*Changes are not saved until you replace it/.test(await notice()), 'notice: ' + await notice());
+      await editTitle('held 1');
+      await g.waitForTimeout(1500);
+      assert(await stored(KEY) === bad, 'saved over: ' + (await stored(KEY)).slice(0, 80));
+      // another notice in its place (as Run hides that of a restore): the
+      // next save held brings it back; Ctrl+S says nothing was saved
+      await g.click('#nb-notice-close');
+      await editTitle('held 2');
+      await g.waitForFunction(() => /^Not saved: .*replace it/.test(document.getElementById('nb-notice-text').textContent) &&
+                              !document.getElementById('nb-notice').hidden, null, { timeout: 5000 });
+      await g.locator('#nb-cells > li').first().focus();
+      await g.keyboard.press('Control+s');
+      await g.waitForTimeout(300);
+      assert(await g.isHidden('#nb-toast') || !/Saved in this browser/.test(await g.textContent('#nb-toast-text')),
+             'toast: ' + await g.textContent('#nb-toast-text'));
+      assert(await stored(KEY) === bad, 'saved over at last');
+      const [dl] = await Promise.all([g.waitForEvent('download'), g.click('#nb-notice-action')]);
+      assert(fs.readFileSync(await dl.path(), 'utf8') === bad, 'Download it: the save');
+      assert(await g.isVisible('#nb-notice-alt') && await g.textContent('#nb-notice-alt') === 'Replace it', 'Replace it offered still');
+      await g.click('#nb-notice-alt');
+      await g.waitForFunction(k => /held 2/.test(localStorage.getItem(k)), KEY, { timeout: 5000 });
+      assert(await stored(KEPT) === older, 'the older copy stays');
+    });
+
+    await g.waitForFunction(() => document.getElementById('nb-status').dataset.state === 'ready', null, { timeout: 60000 });
+    // a code cell of its own, and the events of runs of it
+    await g.click('#nb-end-code');
+    const fi = await g.$$eval('#nb-cells > li', l => l.length - 1);
+    const madeUp = (...evs) => g.evaluate(([i, evs]) => {
+      const id = document.querySelectorAll('#nb-cells > li')[i].dataset.id;
+      for (const ev of evs) window.nbKernelOpts.onCell(id, ev);
+    }, [fi, evs]);
+    const fOut = sel => g.$$eval(`#nb-cells > li:nth-child(${fi + 1}) ${sel}`, l => l.map(e => e.textContent));
+    const fStatus = () => g.$eval(`#nb-cells > li:nth-child(${fi + 1})`, e => e.dataset.status);
+
+    await check(P + 'notebook: values that are no list show nothing; an empty list shows "; no values"', async () => {
+      for (const [values, want] of [['abc', ''], [{ length: 1 }, ''], [7, ''], [null, ''], [[], '; no values'], [[1, 'x'], '1|x']]) {
+        await madeUp({ type: 'start', count: 90 }, { type: 'done', status: 'ok', values });
+        const got = (await fOut('.nb-value')).join('|');
+        assert(await fStatus() === 'ok' && got === want, JSON.stringify(values) + ': ' + await fStatus() + ' ' + JSON.stringify(got));
+      }
+    });
+
+    await check(P + 'notebook: an error that is no object is an error box saying Error, saved as one', async () => {
+      await madeUp({ type: 'start', count: 90 }, { type: 'done', status: 'error', error: 'boom' });
+      const msg = await g.$eval(`#nb-cells > li:nth-child(${fi + 1}) .nb-error-msg`,
+                                e => e.querySelector('.tag').textContent + '|' + e.lastChild.textContent);
+      assert(await fStatus() === 'error' && msg === 'Error|Error', 'shown: ' + await fStatus() + ' ' + msg);
+      await g.waitForFunction(([k, i]) => (JSON.parse(localStorage.getItem(k)).cells[i] || {}).status === 'error', [KEY, fi],
+                              { timeout: 5000 });
+      const outs = JSON.parse(await stored(KEY)).cells[fi].outputs;
+      assert(JSON.stringify(outs) === JSON.stringify([{ k: 'error', error: { text: 'Error', kind: [], chain: [], line: null, form: null } }]),
+             'saved: ' + JSON.stringify(outs));
+    });
+
+    await check(P + 'notebook: call history rows of frames with fields missing, or that are no frames; the cell\'s own marked', async () => {
+      await madeUp({ type: 'start', count: 90 }, { type: 'done', status: 'error', error: { text: 'Error: bad frames',
+        chain: [null, 7, { proc: 'p1' }, { where: 3, form: '(f 1)' }, { where: 'In[90]:2', form: '(h)' },
+                { where: 'In[89]:1', form: '(k)' }, { where: 'In[90]:1', form: '(g)' }] } });
+      const rows = await g.$$eval(`#nb-cells > li:nth-child(${fi + 1}) .nb-trace li`, l => l.map(e =>
+        [e.className, e.querySelector('.where').tagName, e.querySelector('.where').textContent, e.querySelector('.form').textContent].join(':')));
+      // (the cell's own frames are marked "here")
+      assert(rows.join('|') === ':SPAN::|:SPAN::|:SPAN::p1|:SPAN:3:(f 1)|here:BUTTON:In[90]:2:(h)|:SPAN:In[89]:1:(k)|' +
+             'last here:BUTTON:In[90]:1:(g)   <--', 'rows: ' + rows.join('|'));
+    });
+
+    await check(P + 'notebook: a display of size 0 is an empty output, not one too large', async () => {
+      await madeUp({ type: 'start', count: 91 }, { type: 'display', mime: 'image/png', size: 0, id: null },
+                   { type: 'display', mime: 'image/png', size: 5 * 1048576, id: null }, { type: 'done', status: 'ok', values: null });
+      const notes = (await fOut('.nb-note')).join('|');
+      assert(notes === 'An empty output (image/png).|Output too large to show (5.0 MB of image/png).', 'notes: ' + notes);
+    });
+
+    await check(P + 'notebook: a view whose cell is gone when the observer reports it is not painted', async () => {
+      const r = await g.evaluate(() => {
+        // a cell of the example, not painted yet (no entry came for it)
+        const li = document.querySelector('#nb-cells > li[data-type="code"]'), id = li.dataset.id;
+        // its first look finds the view, the second no cell: as when the
+        // cell left the notebook in between
+        let looks = 0;
+        Object.defineProperty(li, 'dataset', { configurable: true, get: () => ({ id: looks++ ? 'gone' : id }) });
+        try { window.nbNearby([{ target: li, isIntersecting: true }]); }
+        catch (e) { return { threw: e.message }; }
+        finally { delete li.dataset; }
+        const before = li.querySelectorAll('.nb-hl span').length;
+        // reported again, it is
+        window.nbNearby([{ target: li, isIntersecting: true }]);
+        return { looks, before, after: li.querySelectorAll('.nb-hl span').length };
+      });
+      assert(!r.threw && r.looks === 2 && r.before === 0 && r.after > 0, JSON.stringify(r));
+    });
+
+    await cx.close();
+  }
+
   await check(P + 'from file:// the page explains that it needs HTTP', async () => {
     const f = await context.newPage();
     f.on('pageerror', e => errors.push('file:// pageerror: ' + e.message));
@@ -3132,6 +3911,25 @@ async function runBrowser(name) {
     // the notebook says so too, and starts nothing
     await assertNotebookLockedOut(f, 'file://', /served over HTTP.*file:\/\/ URLs/);
     if (dual) assert(await f.textContent('#nb-info') === '', 'file://: nb-info ' + await f.textContent('#nb-info'));
+    await f.close();
+  });
+
+  await check(P + 'notebook: in the lockout no entry point to Upload opens a file chooser', async () => {
+    const f = await context.newPage();
+    f.on('pageerror', e => errors.push('file:// upload pageerror: ' + e.message));
+    await f.goto('file://' + path.join(webDir, 'index.html'));
+    await f.waitForFunction(() => document.getElementById('status').dataset.state === 'error', null, { timeout: 10000 });
+    await f.click('#tab-notebook');
+    let chosen = 0;
+    f.on('filechooser', () => { chosen++; });
+    // the menu item as if it were not disabled: another way to it
+    await f.$eval('#nb-menu [data-act="upload"]', b => b.removeAttribute('aria-disabled'));
+    await f.click('#nb-more');
+    await f.click('#nb-menu [data-act="upload"]');
+    await f.waitForTimeout(500);
+    assert(!chosen, 'a file chooser opened');
+    assert(/served over HTTP/.test(await f.textContent('#nb-notice-text')) && await f.isVisible('#nb-notice'),
+           'notice: ' + await f.textContent('#nb-notice-text'));
     await f.close();
   });
 

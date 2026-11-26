@@ -30,7 +30,8 @@
  * .scm file of lang-scheme.js).  No DOM.
  *
  *   create(o) -> {ext, toText(nb) -> string,
- *                 fromText(text) -> {title, cells, warnings}}
+ *                 fromText(text) -> {title (200 characters at most),
+ *                                    cells, warnings}}
  *
  * o: ext ('.scm'); lineComment (';;'), which starts the line of a
  * comment; productName ('CHICKEN') and mode ('scheme'), of the header;
@@ -85,7 +86,8 @@
     const NOTE = o.note ? cm + ' ' + o.note : null;
     const MODELINE = new RegExp('^' + q + ' -\\*-.*-\\*-$'), TITLE_LINE = new RegExp('^' + quote(TITLE) + '(.*)$');
     const isHeadLine = o.isHeadLine || (l => MODELINE.test(l) || TITLE_LINE.test(l) || l === NOTE);
-    const titleOf = lines => { const m = lines.map(l => TITLE_LINE.exec(l)).find(Boolean); return m ? m[1].trim() : null; };
+    // (200 characters at most, as notebook-lib.js's fromJson reads one)
+    const titleOf = lines => { const m = lines.map(l => TITLE_LINE.exec(l)).find(Boolean); return m ? m[1].trim().slice(0, 200) : null; };
     // the commented languages: lang -> marker name, and the markers
     const commented = new Map(Object.entries(o.commented || {}));
     const markers = [...commented].map(([lang, name]) => [lang, new RegExp('\\[\\s*' + quote(name) + '\\s*\\]', 'i')]);

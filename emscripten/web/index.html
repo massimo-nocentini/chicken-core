@@ -788,6 +788,7 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; padding-to
 .nb-trace ol { margin: 4px 0 0; padding: 0; list-style: none; font-size: 12px; overflow-x: auto; }
 .nb-trace li { display: flex; gap: 10px; white-space: pre; }
 .nb-trace li.last { color: var(--term-err); }
+.nb-trace li.here { font-weight: 600; }
 .nb-trace .where { min-width: 7ch; color: var(--muted); }
 .nb-trace button.where { padding: 0; border: 0; background: none; color: var(--accent-strong); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; font: inherit; }
 .nb-trace .all { margin-top: 4px; min-height: 24px; font-size: 12px; padding: 0 8px; }
@@ -1215,7 +1216,7 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; padding-to
     </label>
     <div class="row">
       <label class="f" for="set-args">Extra csi arguments
-        <span class="help">For example <code>-:s128k</code> or <code>-R srfi-1</code>.</span>
+        <span class="help">For example <code>-:s128k</code> or <code>-R srfi-1</code>. Quote with <code>'…'</code> or <code>"…"</code>.</span>
         <input class="input" id="set-args" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off">
       </label>
       <label class="f" for="set-slice">Time slice (ms)

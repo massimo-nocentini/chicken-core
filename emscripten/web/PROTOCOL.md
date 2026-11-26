@@ -65,7 +65,7 @@ Lazy commands, the argument of `webrepl_lazy()` and of the worker's
 
 | value | name | meaning |
 |---|---|---|
-| 1 | LAZY_NEXT | when paused, force one more element |
+| 1 | LAZY_NEXT | pause, or when paused, force one more element |
 | 2 | LAZY_GO | go on forcing elements |
 | 3 | LAZY_PAUSE | stop before the next element (state PAUSED) |
 
@@ -188,8 +188,13 @@ Rules:
   1 MiB is unacknowledged it stops pumping BUSY slices, and it pumps
   again once acks bring that under 512 KiB.  An `ack` whose count is
   not a finite number of at least 0 is ignored.  The console acks
-  what it rendered once per animation frame; nb-kernel.js acks once
-  per call of its `schedule` option (an animation frame by default).
+  what it rendered once per animation frame, and on a hidden page
+  (which gets no frames) what it received, at once and when the page
+  becomes hidden; nb-kernel.js acks once per call of its `schedule`
+  option (by default an animation frame, or a task on a hidden page
+  or when no frame came in 250 ms; the notebook's is a frame, or
+  a task on a hidden page, and what waits for a frame runs when the
+  page becomes hidden).
 - The output of a slice is posted before its `state`.  Output written
   between slices (JavaScript on its own: a timer, the report of an
   exception left uncaught) is posted as one message per run of one fd,
@@ -204,14 +209,17 @@ Rules:
   ignores events that are not `isTrusted` (dispatched by user
   JavaScript, which runs in the same global scope).
 
-Lua's worker has the same messages without `lazy` and `writeFiles`,
-sends the prompt as `output {fd: 4}` and `state {state, prompt}`, and
-starts a second module on a second `init`.  Pharo's has one `fs {id,
-op, ...}` message for the file operations (answered by `fs-result`),
-`eof` as a message of its own, `ack {chars}` (fd 3 counted in bytes),
-fd 3 posted as bytes, `interrupted {registered}` after an interrupt,
-`crash {message, stack, stacks}`, and messages of its own for images,
-saves and git.
+Lua's worker has the same messages without `lazy` and `writeFiles`, but
+its `init` carries `init` (the text run at the start) in place of
+`csirc`, and its `ack {bytes}` is not checked; it sends the prompt as
+`output {fd: 4}` and `state {state, prompt}`, and starts a second
+module on a second `init`.  Pharo's sends `state {state, waiting}`
+(waiting: the state is WAITING) only when the state changes, and `tick`
+while it stays BUSY; it has one `fs {id, op, ...}` message for the file
+operations (answered by `fs-result`), `eof` as a message of its own,
+`ack {chars}` (fd 3 counted in bytes), fd 3 posted as bytes,
+`interrupted {registered}` after an interrupt, `crash {message, stack,
+stacks}`, and messages of its own for images, saves and git.
 
 The compiler worker (compiler-worker.js) has a protocol of its own:
 `compile {id, source, options}`, answered by `compiled {id, ok, code,
@@ -326,15 +334,40 @@ displays with an attachment of `bytes: N` raw bytes after the line,
   `crashed`, when the kernel went away.
 - Routing: stdout and stderr go to the current cell once its `start`
   came, to the cell of the innermost `async-start` while one runs, and
-  else to the log.  `display`, `clear` and the lazy events go to the
-  current cell; one with another rid is logged as a protocol warning
-  and still delivered.  A `done` without a current cell is logged.
-  An event that is not JSON, or not an object, is logged.
+  else to the log.  Events are untrusted (a cell can write them too)
+  and go strictly by rid: `display` and `clear` reach the current cell
+  only when the rid is its own and its `start` came, or the cell of
+  the innermost `async-start` running when the rid is that call's; a
+  `display` with a null rid is logged, and any other is a protocol
+  warning.  The lazy events reach only the current cell, when the rid
+  is its own and its `start` came, and are logged otherwise (a
+  callback's too).  A `done` for another rid than the current cell's is
+  logged and ignored, and one without a current cell is logged.  A line
+  that is not JSON, or not an object (not an array) with a string
+  `ev`, is logged; what is logged of an event is clipped to 200
+  characters.
+- The fields of `done` come from an allow-list, checked: `status` (a
+  string), `ms` (a count), `values` (an array, of strings), `error`
+  (an object), `module` (a string), and `code`, `reason`, `message`;
+  `type`, `count` and `wallMs` are the client's.  A display's missing
+  or null `data` is `""`.  A cell that ends without a result gets an
+  error object of its own.
 - Its states: `off`, `starting`, `idle`, `busy`, `sleeping`, `input`,
-  `paused`, `awaiting`, `dead`, `unavailable`.
-- Stop posts `interrupt` and arms a watchdog (3 s by default), which
-  every message from the worker re-arms; when it fires, the worker is
-  killed, the cell ends `killed` and a new kernel starts.
+  `paused`, `awaiting`, `dead`, `unavailable`.  A `crash` before
+  `ready` makes it `unavailable`, as a worker error before `ready`
+  does, and a cell in flight then ends `crashed`.
+- Stop posts `interrupt` and arms a deadline (`watchdogMs`, 3 s by
+  default) for the cell, or the callback, running (a callback ends
+  with its `async-done`, though the kernel may go straight on to the
+  next call from JavaScript, or, without an `async-start`, with IDLE;
+  and with the `start` of a cell): the worker's `state` messages do
+  not extend it, output does, by `watchdogMs` each time, up to
+  `watchdogCapMs` (10 s) after the Stop, and a second Stop does not
+  extend it.  When it passes, the worker is killed, the cell ends
+  `killed` and a new kernel starts.
+- The worker's messages are handled in order, and its `error` after
+  the messages before it; a message that cannot be decoded is logged.
+  The acks of a kernel killed meanwhile are dropped.
 
 ### Planned (proto 2)
 
@@ -351,23 +384,18 @@ lines), behind an `encodeRequest(req)` of the engine adapter.
   events, `async-start`/`async-done`, `late`, `stream`, `error`,
   `stopped`, `filed-in`.  A frame may carry `bytes: N` and an
   attachment of N bytes; the client reads fd 3 as bytes with bounded
-  lines.  A valid event is an object (not an array) with a string
-  `ev`; anything else is logged, clipped to 200 characters.
-- Routing is strictly by rid: `display` and `clear` reach the current
-  cell only when the rid is its own and its `start` came; another
-  rid's go to that earlier cell as late output, or to the log.  A
-  `done` for another rid is logged and ignored.
+  lines.
+- Routing stays strictly by rid, as today; another rid's `display`
+  and `clear` go to that earlier cell as late output (capability
+  `late`), or to the log.
 - `done.status`: `ok`, `error`, `incomplete` and `interrupted` for
   every engine, `reset`, `terminated` and `syntax` where the engine
   has them; each engine declares which statuses do not cancel the
   queue (chicken `ok` and `reset`, lua `ok`, pharo `ok` and
-  `terminated`).  The client takes the fields of `done` from an
-  allow-list, checking their types.
+  `terminated`).  The allow-list of `done`'s fields takes an engine's
+  own (chicken's `module`, pharo's `truncated`) from the adapter.
 - Display `size` is in bytes of UTF-8; the data cap stays 4 MiB, and
-  raw attachments are capped at 16 MiB.  `data: null` is shown as an
-  empty string.
-- The Stop watchdog is a deadline that only output extends, up to a
-  cap (10 s); a second Stop does not extend it.
+  raw attachments are capped at 16 MiB.
 
 ## 5. The error object
 

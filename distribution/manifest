@@ -319,6 +319,9 @@ emscripten/wasm-eggs.scm
 emscripten/wasm-package.js
 emscripten/webio.scm
 emscripten/webnb.scm
+emscripten/webjs.scm
+emscripten/webjs-pre.js
+emscripten/webjs-main.c
 emscripten/webrepl.h
 emscripten/webrepl-main.c
 emscripten/dylink-main.c
@@ -343,6 +346,8 @@ emscripten/web/lang-js.js
 emscripten/web/engine-page.js
 emscripten/web/session-store.js
 emscripten/web/sessions.js
+emscripten/web/packages.js
+emscripten/web/package-check.js
 emscripten/deploy/README.txt
 emscripten/deploy/serve.py
 GNUmakefile

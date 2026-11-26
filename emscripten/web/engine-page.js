@@ -22,6 +22,7 @@
  * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
  * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  * POSSIBILITY OF SUCH DAMAGE.
+ */
 
 /* UMD: a CommonJS module in node (tests), the global ChickenEnginePage
  * in the page (after states.js, lang-scheme.js and lang-js.js, before
@@ -62,14 +63,17 @@
  *                                   {up, text} or null (whether the state
  *                                   message m says csi waits at the
  *                                   prompt the output tail ends with),
- *                                   argsFor(settings) -> [arg] and
+ *                                   argsFor(settings) -> [arg] (the
+ *                                   Arguments setting split as a shell
+ *                                   would, quotes but no escapes) and
  *                                   initMessage(base, settings) (csi's
  *                                   init message), straightenQuotes(text)
  *                                   (of an input, when the setting asks)
  *   kernel                        kernelArgv(words) -> [arg] (the
  *                                   settings' csi options the kernel can
  *                                   use, and those making csi the
- *                                   kernel), initFields(settings) (the
+ *                                   kernel; words a list, or the setting
+ *                                   split so), initFields(settings) (the
  *                                   fields of the kernel's init message
  *                                   that are csi's: nb-kernel.js's init)
  *   languages [LangScheme, LangJs]
@@ -109,8 +113,33 @@
     return p ? { up: true, text: p[0] } : null;
   }
 
+  // The Arguments setting as a list: words split at white space, where
+  // '…' and "…" quote (white space included) and join the word they
+  // touch, as in a shell, but with no escapes: -e '(print "a b")' works.
+  // A quote that is never closed is a character of its word, and the
+  // words after it are split as usual: a value saved before quotes
+  // meant anything (-I /home/o'brien -R srfi-1) keeps its options.
+  function splitArgs(s) {
+    const str = String(s), out = [];
+    const last = { '"': str.lastIndexOf('"'), "'": str.lastIndexOf("'") };
+    let cur = null, quote = null;
+    for (let i = 0; i < str.length; i++) {
+      const c = str[i];
+      if (quote) {
+        if (c === quote) quote = null; else cur += c;
+      } else if ((c === '"' || c === "'") && last[c] > i) {
+        quote = c;
+        if (cur === null) cur = '';
+      } else if (/\s/.test(c)) {
+        if (cur !== null) { out.push(cur); cur = null; }
+      } else cur = (cur === null ? '' : cur) + c;
+    }
+    if (cur !== null) out.push(cur);
+    return out;
+  }
+
   function argsFor(s) {
-    const extra = s.args.trim() ? s.args.trim().split(/\s+/) : [];
+    const extra = splitArgs(s.args);
     // CHICKEN_parse_command_line stops at the first non "-:" argument
     return [...extra.filter(a => a.startsWith('-:')),
             ...(s.csirc.trim() ? [] : ['-n']),
@@ -140,8 +169,9 @@
   const FLAG = new Set(['-w', '-no-warnings', '-i', '-case-insensitive', '-r7rs-syntax',
                         '-no-parentheses-synonyms']);
 
+  // s: the Arguments setting, or its words
   function kernelArgv(s) {
-    const a = String(s == null ? '' : s).split(/\s+/).filter(Boolean);
+    const a = Array.isArray(s) ? s.map(String) : splitArgs(s == null ? '' : s);
     const runtime = [], kept = [];
     for (let i = 0; i < a.length; i++) {
       const x = a[i];

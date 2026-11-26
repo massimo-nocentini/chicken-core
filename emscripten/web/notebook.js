@@ -39,8 +39,10 @@
  *   a display's data shown (DISPLAY_MAX).
  * - The kernel starts on the first visit to the tab (or the first run).
  * - Kernel output is queued per cell and rendered once per animation
- *   frame; while a cell runs, its outputs keep their first and last 512
- *   KB of streams and 500 outputs (a note says how much was left out).
+ *   frame (while the page is hidden and gets none, as a task: a cell
+ *   printing in a background tab goes on); while a cell runs, its
+ *   outputs keep their first and last 512 KB of streams and 500 outputs
+ *   (a note says how much was left out).
  * - A value that is a lazy stream is shown as its elements arrive, each
  *   as a value is (text, a rich output, or a stream in turn), keeping
  *   the first and last 1000 elements of each stream and 20000 in all;
@@ -154,6 +156,18 @@
   const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
   const fmtNum = n => n.toLocaleString('en-US');
   const isTouch = !!P.touch;
+  // soon: at the next animation frame, or, while the page is hidden and
+  // gets none, as a task.  What waits for a frame when the page goes
+  // hidden runs then (the frame asked for would not come): the kernel's
+  // acks are among it, so a cell printing in a background tab goes on.
+  const waitingFrame = new Set();
+  function later(f) {
+    if (document.hidden) return setTimeout(f, 0);
+    const g = () => { if (waitingFrame.delete(g)) f(); };
+    waitingFrame.add(g);
+    return requestAnimationFrame(g);
+  }
+  document.addEventListener('visibilitychange', () => { if (document.hidden) for (const g of [...waitingFrame]) g(); });
 
   // ---- the notebook model
 
@@ -208,7 +222,7 @@
       sliceMs: () => P.settings.sliceMs,
       watchdogMs: 3000,
       stopOnError: true,
-      schedule: f => requestAnimationFrame(f),
+      schedule: later,
       onCell, onState, onLog,
     });
     return kernel;
@@ -268,14 +282,14 @@
     if (kind === 'kernel') announce(text.replace(/^./, c => c.toUpperCase()));
   }
 
-  // ---- cell events from the kernel (batched per frame)
+  // ---- cell events from the kernel (batched per frame, see later)
 
   const dirty = new Set();
   let frame = 0;
   function queueOp(cell, op) {
     (cell.ops || (cell.ops = [])).push(op);
     dirty.add(cell);
-    if (!frame) frame = requestAnimationFrame(flush);
+    if (!frame) frame = later(flush);
   }
   function flush() {
     frame = 0;
@@ -385,7 +399,7 @@
     if (!cell) {
       if (ev.type === 'stream') log(ev.name, ev.text);
       else if (ev.type === 'display') log('display', ev.mime + ' output not shown');
-      else if (ev.type === 'async' && ev.op === 'done' && ev.status === 'error' && ev.error) log('stderr', ev.error.text);
+      else if (ev.type === 'async' && ev.op === 'done' && ev.status === 'error' && ev.error) log('stderr', errorOf(ev.error).text);
       else if (ev.type === 'async' && ev.op === 'start') callbackFrames.push({ id, cell: null });
       return;
     }
@@ -399,7 +413,7 @@
     const n = indexOf(cell) + 1;
     switch (ev.status) {
     case 'error': {
-      const e = ev.error || { text: 'Error', kind: [], chain: [] };
+      const e = errorOf(ev.error);
       addOutput(cell, { k: 'error', error: e, callback: true });
       announce(clip('A callback of cell ' + n + ' failed: ' + e.text, 120));
       break;
@@ -431,6 +445,10 @@
     'kernel unavailable': 'Not run: the kernel is unavailable.',
     disposed: 'Not run.',
   };
+  // the ErrorObj of a done event, with every field (none, or not an
+  // object: an error that says nothing more)
+  const errorOf = e => Object.assign({ text: 'Error', kind: [], chain: [], line: null, form: null },
+                                     e && typeof e === 'object' ? e : null);
 
   function finish(cell, ev) {
     showStdin(cell, false);
@@ -443,12 +461,12 @@
     case 'ok':
       cell.status = 'ok';
       addValues(cell, ev.values);
-      said = 'Cell ' + n + ' finished' + (ev.values && ev.values.length ? ': ' + ev.values.join(' ') : '');
+      said = 'Cell ' + n + ' finished' + (Array.isArray(ev.values) && ev.values.length ? ': ' + ev.values.join(' ') : '');
       break;
     case 'error':
     case 'incomplete': {
       cell.status = 'error';
-      const e = Object.assign({}, ev.error || { text: 'Error', kind: [], chain: [] });
+      const e = errorOf(ev.error);
       if (ev.status === 'incomplete')
         e.text = 'Incomplete input: ' + String(e.text).replace(/^Error:\s*/, '') + ' — nothing was evaluated';
       addOutput(cell, { k: 'error', error: e });
@@ -641,7 +659,7 @@
     return box;
   }
   function addValues(cell, values) {
-    if (values == null) return;
+    if (!Array.isArray(values)) return;           // null: nothing to show
     if (!values.length) { addOutput(cell, { k: 'value', text: null }); return; }
     for (const v of values) addOutput(cell, { k: 'value', text: String(v) });
   }
@@ -652,7 +670,9 @@
     const msg = h('p', { class: 'nb-error-msg' }, h('span', { class: 'tag', text: incomplete ? 'Incomplete' : 'Error' }),
                   String(e.text).replace(/^Error:\s*/, '').replace(/\s+$/, ''));
     box.appendChild(msg);
-    const chain = Array.isArray(e.chain) ? e.chain : [];
+    // (a frame as the kernel sent it: any of its fields may be missing,
+    // or it may be no object at all)
+    const chain = Array.isArray(e.chain) ? e.chain.map(f => (f && typeof f === 'object' ? f : {})) : [];
     if (chain.length) {
       const det = h('details', { class: 'nb-trace' }, h('summary', { text: 'Call history (' + chain.length + ')' }));
       const ol = h('ol');
@@ -662,14 +682,16 @@
         chain.forEach((f, i) => {
           const last = i === chain.length - 1;
           if (!all && !last && f.where === '<syntax>') return;
-          const m = /^In\[(\d+)\]:(\d+)$/.exec(f.where);
+          const at = String(f.where || ''), m = /^In\[(\d+)\]:(\d+)$/.exec(at);
           let where;
           if (m && Number(m[1]) === cell.count) {
-            where = h('button', { class: 'where', type: 'button', title: 'Show line ' + m[2], text: f.where });
+            where = h('button', { class: 'where', type: 'button', title: 'Show line ' + m[2], text: at });
             where.addEventListener('click', () => selectLine(cell, Number(m[2])));
-          } else where = h('span', { class: 'where', text: f.where });
-          ol.appendChild(h('li', { class: last ? 'last' : null }, where,
-                           h('span', { class: 'form', text: (f.form || f.proc || '') + (last ? '   <--' : '') })));
+          } else where = h('span', { class: 'where', text: at });
+          // (the frames of the cell's own code, as lua's notebook marks them)
+          const own = 'In[' + cell.count + ']', here = cell.count != null && (at === own || at.startsWith(own + ':'));
+          ol.appendChild(h('li', { class: [last && 'last', here && 'here'].filter(Boolean).join(' ') || null }, where,
+                           h('span', { class: 'form', text: String(f.form || f.proc || '') + (last ? '   <--' : '') })));
         });
       };
       fill(false);
@@ -715,7 +737,9 @@
     }
     return div;
   }
-  const tooLarge = (mime, n) => 'Output too large to show (' + (n / 1048576).toFixed(1) + ' MB of ' + mime + ').';
+  // (a size of 0 is an output with nothing in it)
+  const tooLarge = (mime, n) => n > 0 ? 'Output too large to show (' + (n / 1048576).toFixed(1) + ' MB of ' + mime + ').'
+    : 'An empty output (' + mime + ').';
   function addDisplay(cell, ev) {
     const id = ev.id == null ? null : String(ev.id);
     // data too large for the kernel to send: a note (which is saved)
@@ -1174,7 +1198,7 @@
     return div;
   }
   function paint(cell, now) {
-    const v = views.get(cell.id);
+    const v = cell && views.get(cell.id);
     if (!v) return;
     if (nearby && !v.near && !now) { v.dirty = true; return; }
     v.dirty = false;
@@ -1282,6 +1306,7 @@
     cellsEl.insertBefore(li, next ? views.get(next.id).li : null);
     autosize(views.get(cell.id));
     paint(cell, true);
+    updateBalance(cell);
     chromeAll();
     select(cell.id, { focus: 'cell' });
     hideToast();
@@ -1329,6 +1354,7 @@
     v.li.replaceWith(li);
     autosize(views.get(cell.id));
     paint(cell, true);
+    updateBalance(cell);
     chromeAll();
     select(cell.id, { focus: hadFocus ? 'cell' : null });
     announce('Cell ' + (indexOf(cell) + 1) + ' is now a ' + (type === 'code' ? 'code' : 'text') + ' cell');
@@ -1653,7 +1679,7 @@
     } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && k === 's') {
       e.preventDefault();
       saveNow();
-      toast(saveFailed ? 'Could not save in this browser.' : 'Saved in this browser.');
+      if (!saveHeld) toast(saveFailed ? 'Could not save in this browser.' : 'Saved in this browser.');
       // and the named copy it came from (quietly; its toast replaces this one)
       if (origin && window.ChickenSaves) window.ChickenSaves.open({ kind: 'notebook', mode: 'quick' });
     }
@@ -1676,7 +1702,8 @@
   $('nb-end-text').addEventListener('click', () => editCell(insertCell(nb.cells.length, 'markdown', '')));
 
   const menu = $('nb-menu'), moreBtn = $('nb-more');
-  const items = () => [...menu.querySelectorAll('[role="menuitem"]')];
+  // (an item hidden is not one: the arrow keys skip it)
+  const items = () => [...menu.querySelectorAll('[role="menuitem"]')].filter(b => !b.hidden);
   function openMenu() {
     menu.hidden = false;
     moreBtn.setAttribute('aria-expanded', 'true');
@@ -1747,7 +1774,10 @@
     case 'export-scm': exportScm(); break;
     case 'export-json': exportJson(); break;
     case 'export-html': exportHtml(); break;
-    case 'upload': $('nb-upload').click(); break;
+    case 'upload':                      // (from any entry point, not the menu only)
+      if (P.unavailable && unavailableNow()) return;
+      $('nb-upload').click();
+      break;
     case 'packages': if (P.openPackages) P.openPackages(); break;
     case 'settings': P.openSettings(); break;
     case 'keys': openShortcuts(); break;
@@ -1856,6 +1886,7 @@
   const keysDlg = $('nb-shortcuts');
   let keysReturn = null;
   function openShortcuts() {
+    if (keysDlg.open) return;           // (the focus to return to stays the one before it)
     keysReturn = document.activeElement;
     keysDlg.showModal();
   }
@@ -1887,11 +1918,15 @@
     announce('Imported ' + f.name + ': ' + res.cells.length + ' cells');
   });
 
+  // the files uploaded are toasted, those that could not be read are
+  // in a notice
   async function upload(files) {
     if (!files.length || (P.unavailable && unavailableNow())) return;
-    await P.uploadFiles(files);
-    const names = files.map(f => f.name.replace(/^.*[\\/]/, ''));
-    toast('Uploaded ' + clip(names.join(', '), 60) + '. Load it with (load "' + names[0] + '").', null, null, 6000);
+    const { names, failed } = await P.uploadFiles(files);
+    if (failed.length)
+      showNotice('upload', clip('Could not read ' + failed.map(f => f.name + ': ' + f.reason).join('; ') + '.', 400));
+    if (names.length)
+      toast('Uploaded ' + clip(names.join(', '), 60) + '. Load it with (load "' + names[0] + '").', null, null, 6000);
   }
   $('nb-upload').addEventListener('change', e => {
     const files = [...e.target.files];
@@ -1968,8 +2003,10 @@
     for (const k in o) if (k[0] !== '_') r[k] = o[k];
     return r;
   }
+  // the outputs saved, up to MAX characters; never a transient note (the
+  // "Not run: …" of a cell cancelled), capped or not
   function capOutputs(outs, max) {
-    if (max === Infinity) return outs.map(stripOutput);
+    if (max === Infinity) return outs.filter(o => !o.transient).map(stripOutput);
     let left = max;
     const r = [];
     for (const o of outs) {
@@ -2055,14 +2092,15 @@
 
   // Export .html: the notebook as the page shows it, as a static page of
   // its own (no script, nothing loaded from elsewhere).  Its DOM is made
-  // of trees the page already trusts: markdown rendered again (all code
-  // blocks colored), the sources highlighted (up to SYN_MAX characters
-  // each, as in the editor, and HTML_SYN_MAX in all) and copies of the
-  // output areas without their buttons; it is serialized, never assembled
-  // from strings, and read back before it is saved (see settle).  Its
-  // style is the page's own rules for these parts, taken from the text of
-  // index.html's <style id="page-style"> (the code as the editor shows it:
-  // CSS_CODE), and a few for the layout of a static page.
+  // of trees the page already trusts: markdown rendered again (its code
+  // blocks colored as the page colors them), the sources highlighted (up
+  // to SYN_MAX characters each, as in the editor; HTML_SYN_MAX characters
+  // of code in all) and copies of the output areas without their
+  // buttons; it is serialized, never assembled from strings, and read
+  // back before it is saved (see settle).  Its style is the page's own
+  // rules for these parts, taken from the text of index.html's <style
+  // id="page-style"> (the code as the editor shows it: CSS_CODE), and a
+  // few for the layout of a static page.
   const HTML_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
   const HTML_SYN_MAX = 1024 * 1024;
   // the page's rules kept: tokens, the cells, their counts and status
@@ -2211,9 +2249,9 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
   function exportHtml() {
     const doc = document.implementation.createHTMLDocument('');
     const ids = new Set(), list = h('div', { class: 'nb-cells' });
+    // colored while the budget lasts (a big notebook is not frozen): a
+    // source is charged its length, a text cell the code it colors only
     let heading = '', syn = HTML_SYN_MAX;
-    // colored while the budget lasts (a big notebook is not frozen)
-    const colors = s => s.length <= syn && (syn -= s.length, true);
     for (const cell of nb.cells) {
       const v = views.get(cell.id);
       if (!v) continue;
@@ -2222,8 +2260,11 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
       const div = h('div', { class: 'nb-cell', 'data-type': cell.type, 'data-lang': own ? lang.id : null });
       if (cell.type === 'markdown') {
         if (!cell.source.trim()) continue;
-        const md = h('div', { class: 'nb-md' }, L.renderMarkdown(cell.source, document, 'nb-h-',
-                                                                  { ids, langs: LANGS, lazy: !colors(cell.source) }));
+        const md = h('div', { class: 'nb-md' }, L.renderMarkdown(cell.source, document, 'nb-h-', { ids, langs: LANGS, lazy: true }));
+        // its code blocks, as a render of the page colors them (one left
+        // plain is no longer marked for it)
+        const most = Math.min(syn, L.HIGHLIGHT_MAX);
+        syn -= most - L.colorCode(md, synHighlight, most);
         const hd = !heading && md.querySelector('h1, h2, h3, h4, h5, h6');
         if (hd) heading = hd.textContent.trim();
         div.append(h('div', { class: 'nb-body' }, md));
@@ -2231,7 +2272,9 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
         const out = staticOutputs(cell, v);
         if (!cell.source.trim() && !out) continue;
         for (const k of ['status', 'stale', 'edited']) if (v.li.dataset[k]) div.dataset[k] = v.li.dataset[k];
-        const code = h('code', null, cell.source.length <= SYN_MAX && colors(cell.source) ? L.highlightDom(document, lang.highlight(cell.source)) : cell.source);
+        const colored = cell.source.length <= SYN_MAX && cell.source.length <= syn;
+        if (colored) syn -= cell.source.length;
+        const code = h('code', null, colored ? L.highlightDom(document, lang.highlight(cell.source)) : cell.source);
         div.append(h('div', { class: 'nb-gutter' }, h('span', { class: 'nb-count', text: v.count.textContent }),
                      own ? h('span', { class: 'nb-lang', text: lang.short }) : null),
                    h('div', { class: 'nb-body' }, h('pre', { class: 'nb-code' }, code), out));
@@ -2253,7 +2296,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
     download(fileName('.html'), settle(doc, list), 'text/html');
   }
 
-  let saveTimer = 0, saveFailed = false, lastSaved = null;
+  let saveTimer = 0, saveFailed = false, lastSaved = null, saveHeld = false;
   // editGen counts the changes (every one schedules a save); cleanGen is
   // its value when the notebook matched its named copy (origin)
   let editGen = 0, cleanGen = -1, origin = null;
@@ -2262,12 +2305,42 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveNow, 600);
   }
+  // A saved notebook this page cannot read (one saved by a later version
+  // of the page, or damaged) would be lost to the next autosave: it is
+  // copied to UNREADABLE_KEY first, which nothing else writes, and the
+  // notice offers it as a file.  When that copy cannot be made (storage
+  // full, or an earlier unreadable save is kept there), autosave is held
+  // until the user chooses to replace the save; a save held brings that
+  // notice back when another took its place (Run hides the one of a
+  // restore, say).
+  const UNREADABLE_KEY = 'notebook.unreadable';
+  let unreadable = null;
+  const getUnreadable = () => download('unreadable-notebook.json', unreadable, 'application/json');
+  function keepUnreadable(text) {
+    const prev = P.store.get(UNREADABLE_KEY, null);
+    const kept = prev === text || (prev == null && P.store.set(UNREADABLE_KEY, text));
+    unreadable = text;
+    if (kept)
+      showNotice('restored', 'The saved notebook could not be read, so the example was loaded. ' +
+                 'A copy of the save is kept in this browser.', ['Download it', getUnreadable]);
+    else {
+      saveHeld = true;
+      heldNotice('The saved notebook could not be read, so the example was loaded. ');
+    }
+  }
+  function heldNotice(prefix) {
+    showNotice('held', (prefix || 'Not saved: the saved notebook this page could not read is kept. ') +
+               'Changes are not saved until you replace it: download it first to keep it.',
+               ['Download it', () => { getUnreadable(); heldNotice(prefix); }],
+               ['Replace it', () => { saveHeld = false; saveNow(); }]);
+  }
   function write(s) {
     try { localStorage.setItem(SAVE_KEY, s); lastSaved = s; return true; } catch (e) { return false; }
   }
   function saveNow() {
     clearTimeout(saveTimer);
     saveTimer = 0;
+    if (saveHeld) { if (noticeKind !== 'held') heldNotice(); return; }
     nb.modified = new Date().toISOString();
     if (!nb.created) nb.created = nb.modified;
     let s = L.toJson(snapshot(true));
@@ -2300,6 +2373,8 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
   }
   addEventListener('storage', e => {
     if (e.key !== SAVE_KEY || !e.newValue || sameSave(e.newValue, lastSaved)) return;
+    // (a save held is gone: nothing is kept from it any more)
+    if (saveHeld) { saveHeld = false; hideNotice('held'); }
     // Load theirs loads what the other tab saved then, not what storage
     // holds when it is clicked: this tab's autosave may have replaced it
     // since (and the other tab may be gone), so it is saved again.
@@ -2370,6 +2445,9 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
     saveTimer = 0;
     lastSaved = text;
     nb.modified = res.modified;
+    // the version its outputs are from, until a kernel says its own (a
+    // save made before one started keeps it then)
+    if (res.chicken && !nb.chicken) nb.chicken = res.chicken;
     if (!restoredNotice('Restored from your last visit. ', res.warnings) && !first) hideNotice('storage');
     offerPackages(res.packages, null);
     return true;
@@ -2494,7 +2572,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
   if (saved && restore(saved, true)) readOrigin(saved);
   else {
     load(E.example());
-    if (saved) showNotice('restored', 'The saved notebook could not be read, so the example was loaded.');
+    if (saved) keepUnreadable(saved);
     clearTimeout(saveTimer);          // nothing to save until the first change
     saveTimer = 0;
     origin = null;

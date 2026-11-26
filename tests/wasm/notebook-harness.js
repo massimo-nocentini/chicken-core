@@ -35,9 +35,11 @@
 // kernel ("csi -n -e (##webnb#kernel)") through repl-driver.js: it posts
 // requests with post() and reads the events on fd 3.  Part C drives the
 // page's client, nb-kernel.js, against the real WEB_DIR/repl-worker.js
-// in worker_threads (behind the shim of worker-harness.js).  With
-// --eggs (tests/wasm-eggs.sh, on a build with the test eggs) only the
-// egg case runs; with --package=DIR (the packages lane) only the
+// in worker_threads (behind the shim of worker-harness.js), and, for
+// what it does with a kernel that misbehaves (forged or stale events,
+// a crash, a worker error), against stand-in workers the case drives.
+// With --eggs (tests/wasm-eggs.sh, on a build with the test eggs) only
+// the egg case runs; with --package=DIR (the packages lane) only the
 // package cases: DIR is the package of the test eggs made by make
 // wasm-package, whose build for the ABI of the modules tested is
 // written under /packages, before the kernel starts or into a running
@@ -256,6 +258,14 @@ async function partL() {
     eq([{ args: '', csirc: '' }, { args: '  -:s128k foo -:x bar ', csirc: '' }, { args: '-R srfi-1', csirc: '(x)' },
         { args: '-b', csirc: ' \n' }].map(C.argsFor),
        [['-n'], ['-:s128k', '-:x', '-n', 'foo', 'bar'], ['-R', 'srfi-1'], ['-n', '-b']], 'argsFor');
+    // split as a shell would, with quotes but no escapes: a quote joins
+    // the word it touches, '' is a word, one left open is a character
+    eq([`-e '(print "a  b")'`, `x'y z'w "" -:s1m "u \\v`, `''`, ` "it's" 'say "hi"'\t`, `it's.scm -:d`].map(args => C.argsFor({ args, csirc: '' })),
+       [['-n', '-e', '(print "a  b")'], ['-:s1m', '-n', 'xy zw', '', '"u', '\\v'], ['-n', ''], ['-n', "it's", 'say "hi"'],
+        ['-:d', '-n', "it's.scm"]],
+       'argsFor: quotes');
+    eq(Engine.kernel.initFields({ args: "-I /home/o'brien -R srfi-1", csirc: '' }).args,
+       ['-I', "/home/o'brien", '-R', 'srfi-1', '-n', '-e', '(##webnb#kernel)'], 'initFields: a quote left open');
     const base = { type: 'init', sliceMs: 50 };
     const m = C.initMessage(base, { args: '-w', csirc: '(define a 1)' });
     assert(m === base, 'initMessage completes its base');
@@ -445,6 +455,10 @@ async function partL() {
     for (const t of ['a\rb', 'a\r\nb', 'a\n\nb', 'a\r\rb'])
       eq(read(LangScheme.toPercent(Object.assign(nbOf([{ type: 'code', source: '(f)' }]), { title: t }))),
          ['a b', [['code', '(f)']]], 'title ' + J(t));
+    // a title of 200 characters at most, as fromJson reads one
+    for (const marks of ['', '\n;; %%'])
+      eq(read(';; -*- mode: scheme -*-\n;; CHICKEN notebook: ' + 'T'.repeat(5000) + marks + '\n\n(f)')[0], 'T'.repeat(200),
+         'a long title' + (marks ? ', with markers' : ''));
     // what percent-format.js knows of a language is what it is given: Lua's file
     const Lua = Percent.create({ ext: '.lua', lineComment: '--', productName: 'Lua', mode: 'lua', splitChunks: t => t.split(/\n\n+/),
                                  note: 'Exported from the Lua notebook.' });
@@ -456,6 +470,15 @@ async function partL() {
        'read back');
     eq(Lua.fromText('-- Lua notebook: M\n-- Exported from the Lua notebook.\n-- mine\n\nf()').cells.map(c => c.source),
        ['-- mine', 'f()'], 'its header without markers');
+  });
+
+  await check('L-NB5 .json: the version of CHICKEN the outputs are from reads back (a save restored keeps it)', async () => {
+    const read = meta => NbLib.fromJson(JSON.stringify({ format: 'chicken-notebook', version: 1, meta, cells: [] })).chicken;
+    eq(NbLib.fromJson(NbLib.toJson(Object.assign(nbOf([]), { chicken: '6.0.0' }))).chicken, '6.0.0', 'written and read');
+    eq([read({}), read({ chicken: null }), read({ chicken: '' }), read({ chicken: 6 }), read({ chicken: ['6'] })],
+       [null, null, null, null, null], 'none, or not a string');
+    eq(read({ chicken: 'v'.repeat(500) }).length, 100, 'at most 100 characters');
+    eq(NbLib.fromJson('{"format": "chicken-notebook", "cells": []}').chicken, null, 'without meta');
   });
 
   await check('L-MD1 renderMarkdown: heading ids id, id-2, id-3, ... found in time linear in the headings', async () => {
@@ -504,6 +527,11 @@ async function partL() {
     // one language as {fence, highlight} (pharo's notebook-lib.js), of syn ''
     eq(blocks(NbLib.renderMarkdown('```st\nx\n```', D.doc, 't-', { fence: /^st$/, highlight: () => [['special', 'x']] })),
        [[null, 1, 'x']], '{fence, highlight}');
+    // {fence} without a highlight leaves the blocks for colorCode
+    const st = NbLib.renderMarkdown('```st\nx\n```', D.doc, 't-', { ids: new Set(), fence: /^(st)?$/ });
+    eq(blocks(st), [['', 0, 'x']], '{fence}: marked, lazy');
+    eq([NbLib.colorCode(st, () => () => [['special', 'x']]) < NbLib.HIGHLIGHT_MAX, blocks(st)], [true, [[null, 1, 'x']]],
+       '{fence}: colored by colorCode');
   });
 
   // what the parser reads of an html output: tidyHtml writes every element
@@ -577,7 +605,8 @@ async function partL() {
     }
   });
 
-  await check('L-SAN3 dropHandlers takes the handlers out of an SVG, and nothing else; linear on 4 MB inputs', async () => {
+  await check('L-SAN3 dropHandlers takes the handlers, the DOCTYPE and the namespaces but SVG\'s out of an SVG, and nothing else; linear on 4 MB inputs', async () => {
+    const SVG = 'xmlns="http://www.w3.org/2000/svg"';
     const cases = [
       ['<svg xmlns="http://www.w3.org/2000/svg"><rect onclick="x" width="2"/></svg>',
        '<svg xmlns="http://www.w3.org/2000/svg"><rect width="2"/></svg>'],
@@ -586,20 +615,36 @@ async function partL() {
       ['<g\n\tonmouseover="x"\n>t</g>', '<g\n>t</g>'],
       ['<!-- <rect onclick="x"/> --><rect onclick="y"/>', '<!-- <rect onclick="x"/> --><rect/>'],
       ['<text>a > b</text><rect onclick="x"/>', '<text>a > b</text><rect/>'],
-      ['<!DOCTYPE svg [<!ENTITY e "x>y"> <!-- ] -->]><svg onload="x"/>', '<!DOCTYPE svg [<!ENTITY e "x>y"> <!-- ] -->]><svg/>'],
+      ['<!DOCTYPE svg [<!ENTITY e "x>y"> <!-- ] -->]><svg onload="x"/>', '<svg/>'],
+      // the DOCTYPE goes: its entities, default attributes, and a quote in
+      // a comment or a PI of its subset
+      [`<!DOCTYPE svg [<!ENTITY e "<g onclick='x'/>">]><svg ${SVG}>&e;</svg>`, `<svg ${SVG}>&e;</svg>`],
+      [`<!DOCTYPE svg [<!ATTLIST svg onload CDATA "x">]><svg ${SVG}/>`, `<svg ${SVG}/>`],
+      [`<!DOCTYPE svg [<!-- ' -->]><svg ${SVG} onload="x"/>`, `<svg ${SVG}/>`],
+      [`<!DOCTYPE svg [<?pi ' ?>]><svg ${SVG} onload="x"/>`, `<svg ${SVG}/>`],
+      ['<?xml version="1.0"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n<svg/>',
+       '<?xml version="1.0"?>\n\n<svg/>'],
+      ['<svg/><!DOCTYPE svg [ <svg onload="x"/>', '<svg/>'],
+      // a namespace but SVG's, XLink's and XML's is renamed, one name each
+      [`<svg ${SVG} xmlns:h="http://www.w3.org/1999/xhtml" xmlns:x="http://www.w3.org/1999/xlink"><h:p dir="auto"/>` +
+       `<g xmlns='http://www.w3.org/1998/Math/MathML' xmlns:k="http://www.w3.org/1999/&#120;html" xmlns:xml="http://www.w3.org/XML/1998/namespace"/></svg>`,
+       `<svg ${SVG} xmlns:h="urn:x-nb-ns:1" xmlns:x="http://www.w3.org/1999/xlink"><h:p dir="auto"/>` +
+       `<g xmlns='urn:x-nb-ns:2' xmlns:k="urn:x-nb-ns:3" xmlns:xml="http://www.w3.org/XML/1998/namespace"/></svg>`],
       ['<![CDATA[<rect onclick="x"/>]]>'], ['<rect width="2"/>'], ['<rect onclick=x width="2"/>'], ['<rect width="2" onclick="x'],
       ['a < b'],
     ];
     for (const [src, want] of cases) eq(NbLib.dropHandlers(src), want === undefined ? src : want, J(src));
     const inputs = { 'handlers': '<r a="1" onclick="x"/>'.repeat(200000), '<': '<'.repeat(4000000),
-                     'attributes': '<r ' + 'a="1" '.repeat(700000), 'comments': '<!--'.repeat(1000000) };
+                     'attributes': '<r ' + 'a="1" '.repeat(700000), 'comments': '<!--'.repeat(1000000),
+                     'doctypes': '<!x "a">'.repeat(500000), 'a subset': '<!x [' + '<!--'.repeat(1000000),
+                     'namespaces': '<r xmlns="u"/>'.repeat(300000) };
     for (const [k, src] of Object.entries(inputs)) {
       const t = now(), r = NbLib.dropHandlers(src), ms = now() - t;
       assert(ms < 5000 && (k !== 'handlers' || r === '<r a="1"/>'.repeat(200000)), k + ' in ' + ms.toFixed(0) + ' ms');
     }
   });
 
-  await check('L-SAN4 sanitizeMarkup: the parser sees no handler; children before attributes; a <bdi> of one <span>; refusals', async () => {
+  await check('L-SAN4 sanitizeMarkup: the parser sees no handler; children before attributes; a <bdi> of one <span>; links; refusals', async () => {
     const D = standInDom();
     const html = s => D.shown(NbLib.sanitizeMarkup(s, 'html', 'o-', D.doc));
     eq(html('<p class="x" onclick="alert(1)" dir=auto>rich <b>html</b><img src=x onerror="y" alt=a></p>'),
@@ -614,6 +659,9 @@ async function partL() {
     assert(at('set', 'p', 'dir') > at('append', 'p', 'b') && at('set', 'p', 'title') > at('append', 'p', 'b') &&
            at('append', 'b', '#text') >= 0 && at('append', '#frag', 'p') > at('set', 'p', 'dir'), 'the order ' + J(D.log));
     eq(html('<bdi dir=rtl>a<b>b</b></bdi>x'), '<bdi dir="rtl"><span>a<b>b</b></span></bdi>x', 'a <bdi>');
+    // a link out opens apart (set once its href is)
+    eq(html('<a href="https://x/">l</a><a href="#f">g</a>'),
+       '<a href="https://x/" rel="noopener noreferrer" target="_blank">l</a><a href="#o-f">g</a>', 'links');
     eq(html('<span data-nb-bdi="">a</span><i data-nb-dir="ltr">b</i>'), '<bdi><span>a</span></bdi><i dir="ltr">b</i>',
        'what tidyHtml writes of a <bdi> and dir, as written');
     // (a parsed body: dir and data-nb-dir, the first one is kept)
@@ -1723,7 +1771,7 @@ function client(extra = {}) {
     files: () => [],
     sliceMs: () => 50,
     schedule: f => setImmediate(f),
-    onCell: (id, ev) => { (c.cells[id] = c.cells[id] || []).push(ev); c.all.push([id, ev]); },
+    onCell: (id, ev) => { (c.cells[id] = c.cells[id] || []).push(ev); c.all.push([id, ev]); if (c.hook) c.hook(id, ev); },
     onState: (st, info) => { c.states.push(st); c.cb.push([st, info.callback]); },
     onLog: (kind, text) => c.logs.push([kind, text]),
   }, extra));
@@ -1733,6 +1781,47 @@ function client(extra = {}) {
   c.async = id => (c.cells[id] || []).filter(e => e.type === 'async' || e.async === true);
   c.tail = () => J({ states: c.states.slice(-6), logs: c.logs.slice(-4), all: c.all.slice(-4) }).slice(-1500);
   current = c;
+  return c;
+}
+
+// A client of stand-in workers, which the case drives as a kernel that
+// misbehaves would: c.workers are those made, each with what the client
+// posted (posted), send(m) (a message of the worker), events(...evs)
+// (lines on fd 3: objects, or text as it is), state(st), error(text)
+// (the worker's error event) and terminated.  c.boot() starts the
+// kernel: the worker is ready and says hello.
+function fakeClient(extra = {}) {
+  const workers = [];
+  const make = () => {
+    const f = { posted: [], terminated: false, onmessage: null, onerror: null, onmessageerror: null };
+    f.postMessage = m => f.posted.push(m);
+    f.terminate = () => { f.terminated = true; };
+    f.send = m => { if (f.onmessage) f.onmessage({ data: m }); };
+    f.events = (...evs) => f.send({ type: 'output', fd: 3,
+                                    text: evs.map(e => (typeof e === 'string' ? e : J(e)) + '\n').join('') });
+    f.state = st => f.send({ type: 'state', state: st, lazy: false });
+    f.error = message => { if (f.onerror) f.onerror({ message, preventDefault() {} }); };
+    f.acks = () => f.posted.filter(m => m.type === 'ack').reduce((n, m) => n + m.bytes, 0);
+    workers.push(f);
+    return f;
+  };
+  const c = client(Object.assign({ createWorker: make, getModule: () => Promise.resolve(undefined) }, extra));
+  c.workers = workers;
+  c.worker = () => workers[workers.length - 1];
+  c.spawned = n => waitFor('worker ' + n, () => workers.length >= n && workers[n - 1].onmessage && workers[n - 1]);
+  c.boot = async () => {
+    const p = c.k.start();
+    const f = await c.spawned(workers.length + 1);
+    f.send({ type: 'ready' });
+    f.events({ ev: 'hello', proto: 1, version: 'stand-in' });
+    await p;
+    return f;
+  };
+  // the request of the cell run last: its rid
+  c.rid = () => {
+    const r = c.worker().posted.filter(m => m.type === 'request').pop();
+    return r ? Number(/^\w+ (\d+) /.exec(r.text)[1]) : null;
+  };
   return c;
 }
 
@@ -1857,6 +1946,9 @@ async function partC() {
     eq(kernelArgv(''), ['-n', '-e', '(##webnb#kernel)'], 'empty');
     eq(kernelArgv('  -w -K prefix -I /x -R -e -: '),
        ['-:', '-w', '-K', 'prefix', '-I', '/x', '-n', '-e', '(##webnb#kernel)'], 'mixed');
+    // quoted as for the console (engine-page.js's argsFor), or a list
+    eq(kernelArgv(`-I "/a dir" -D 'f g' -e '(x y)'`), ['-I', '/a dir', '-D', 'f g', '-n', '-e', '(##webnb#kernel)'], 'quoted');
+    eq(kernelArgv(['-I', '/a dir', '-w']), ['-I', '/a dir', '-w', '-n', '-e', '(##webnb#kernel)'], 'a list');
   });
 
   await check('C11 rich output and stderr reach the cell; cancel() removes queued cells', async () => {
@@ -2243,6 +2335,430 @@ async function partC() {
   C.k.dispose();
 }
 
+// ---- Part C, continued: the Stop watchdog and the schedule of acks
+// with the real worker, and what the client does with a kernel that
+// misbehaves (stand-in workers, fakeClient)
+
+async function partCK() {
+  // a cell that catches the interrupt and goes on: it reports a state
+  // after every slice, and prints when PRINTS
+  const swallow = prints => '(let loop () (handle-exceptions e (loop) (let spin ((i 0)) ' +
+        (prints ? '(if (= 0 (modulo i 20000)) (print i)) ' : '') + '(spin (+ i 1)))))';
+  // Stop, and the time from it to the cell's end (null: none in MS)
+  const stopped = async (W, p, ms = 8000) => {
+    const t = now();
+    W.k.stop();
+    const d = await Promise.race([p, sleep(ms).then(() => null)]);
+    return [d, now() - t];
+  };
+
+  await check('C22 watchdog: a cell that catches the interrupt and goes on is killed watchdogMs after Stop', async () => {
+    const W = client({ watchdogMs: 1000 });
+    try {
+      const p = W.k.run('sw', swallow(false));
+      await waitFor('busy', () => W.k.state === 'busy');
+      await sleep(300);
+      const [d, ms] = await stopped(W, p);
+      assert(d, 'the cell ended (the states it reported did not keep it alive)');
+      eq([d.status, d.reason], ['killed', 'unresponsive'], 'killed');
+      assert(ms >= 998 && ms < 2500, 'after watchdogMs: ' + ms);
+      eq((await W.k.run('after', '(+ 1 2)')).values, ['3'], 'respawned');
+    } finally { W.k.dispose(); }
+  });
+
+  await check('C23 watchdog: output extends the deadline, up to watchdogCapMs after Stop', async () => {
+    const W = client({ watchdogMs: 1000, watchdogCapMs: 2500 });
+    try {
+      const p = W.k.run('swp', swallow(true));
+      await waitFor('output', () => W.stream('swp').length > 0);
+      const [d, ms] = await stopped(W, p);
+      assert(d, 'the cell ended (its output did not keep it alive past the cap)');
+      eq([d.status, d.reason], ['killed', 'unresponsive'], 'killed');
+      assert(ms >= 2400 && ms < 4500, 'extended by its output, to the cap: ' + ms);
+    } finally { W.k.dispose(); }
+  });
+
+  await check('C24 watchdog: a second Stop does not extend the deadline', async () => {
+    const W = client({ watchdogMs: 1000 });
+    try {
+      const p = W.k.run('big', '(define big (expt 7 60000000))');
+      await waitFor('busy', () => W.k.state === 'busy');
+      await sleep(200);
+      const t = now();
+      W.k.stop();
+      await sleep(600);
+      W.k.stop();
+      const d = await Promise.race([p, sleep(8000).then(() => null)]);
+      const ms = now() - t;
+      assert(d && d.status === 'killed', 'killed: ' + J(d));
+      assert(ms >= 998 && ms < 1450, 'watchdogMs after the first Stop: ' + ms);
+    } finally { W.k.dispose(); }
+  });
+
+  // The deadline of a Stop of a callback is the callback's: a cell
+  // that runs once it ended has its own (Stop gives it one).
+  await check('C25 watchdog: after Stop of a callback that ended, a cell silent for longer is not killed', async () => {
+    const W = client({ watchdogMs: 1000 });
+    try {
+      await W.k.run('cb', '(import js) (begin (js-call (js-eval "f => setTimeout(f, 20)") ' +
+                          '(lambda () (let loop () (loop)))) (void))');
+      await waitFor('busy with a callback', () => W.k.callback && W.k.state === 'busy', 5000);
+      W.k.stop();
+      // (the first frame is the timer's, which queued the call)
+      await waitFor('interrupted', () => W.async('cb').some(e => e.op === 'done' && e.status !== 'ok'), 5000);
+      eq(W.async('cb').filter(e => e.op === 'done').map(e => e.status), ['ok', 'interrupted'], 'the callback');
+      const d = await W.k.run('quiet', 'const t = Date.now(); while (Date.now() - t < 1800); 7', 'js');
+      eq([d.status, d.values], ['ok', ['7']], 'the cell ran to its end');
+      assert(!W.logs.some(([k, x]) => k === 'kernel' && /did not respond/.test(x)), 'no kill: ' + J(W.logs));
+    } finally { W.k.dispose(); }
+  });
+
+  // The deadline of a Stop of a callback ends with that callback, though
+  // the kernel goes straight on to the next call from JavaScript (one
+  // that came meanwhile) and never reports IDLE in between.
+  await check('C25b watchdog: Stop of a callback that ends is no kill, though the next ones keep the kernel busy', async () => {
+    const W = client({ watchdogMs: 1000 });
+    try {
+      await W.k.run('kd', '(define kept 25) (define (work) (let loop ((i 0)) (if (< i 1000000) (loop (+ i 1)))))');
+      await W.k.run('ki', "globalThis.iv25 = setInterval(() => scheme.call('work'), 10); 'started'", 'js');
+      await waitFor('busy with a callback', () => W.k.callback && W.k.state === 'busy', 5000);
+      await sleep(300);
+      W.k.stop();
+      await waitFor('interrupted', () => W.async('ki').some(e => e.op === 'done' && e.status === 'interrupted'), 5000);
+      await sleep(2000);
+      assert(W.k.callback, 'still busy with the next callbacks');
+      assert(!W.logs.some(([k, x]) => k === 'kernel' && /did not respond/.test(x)), 'no kill: ' + J(W.logs));
+      assert(!W.async('ki').some(e => e.op === 'done' && e.status === 'killed'), 'no callback killed');
+      const d = await Promise.race([W.k.run('kc', "clearInterval(iv25); 'cleared'", 'js'), sleep(10000).then(() => null)]);
+      assert(d && d.status === 'ok', 'the cell ran: ' + J(d));
+      eq((await W.k.run('kk', 'kept')).values, ['25'], 'the definition is kept');
+    } finally { W.k.dispose(); }
+  });
+
+  // Stop ends the stream being shown, and the promises among the values
+  // after it are not forced: the cell ends ok well before the deadline
+  await check('C25c one Stop ends a cell whose values are two lazy streams: ok, the second not forced', async () => {
+    const W = client({ watchdogMs: 1000 });
+    try {
+      await W.k.run('ld', '(define kept 25) (define (nats n) (delay (cons n (nats (+ n 1)))))');
+      const p = W.k.run('lv', '(values (nats 0) (nats 1000000))');
+      await waitFor('items', () => (W.cells.lv || []).some(e => e.type === 'lazy' && e.op === 'item'), 5000);
+      await sleep(300);
+      const [d, ms] = await stopped(W, p, 5000);
+      assert(d, 'the cell ended');
+      eq([d.status, d.values], ['ok', ['#<promise>']], 'done');
+      assert(ms < 1000, 'before the deadline: ' + ms);
+      const lz = W.cells.lv.filter(e => e.type === 'lazy');
+      eq(lz.filter(e => e.op !== 'item').map(e => e.op + ':' + (e.how || '')), ['open:', 'end:stopped'], 'one stream');
+      assert(!lz.some(e => e.op === 'item' && /^1000000$/.test(e.data)), 'the second not forced');
+      assert(!W.logs.some(([k, x]) => k === 'kernel' && /did not respond/.test(x)), 'no kill: ' + J(W.logs));
+      eq((await W.k.run('lk', 'kept')).values, ['25'], 'the definition is kept');
+    } finally { W.k.dispose(); }
+  });
+
+  // No animation frame comes (a hidden page, or one hidden after the
+  // frame was asked for): the default schedule acks all the same.
+  await check('C26 the default schedule acks on a hidden page, and when no frame comes', async () => {
+    const had = 'document' in globalThis, held = [];
+    globalThis.document = { hidden: true };
+    globalThis.requestAnimationFrame = f => { held.push(f); return held.length; };
+    const W = client({ schedule: undefined });
+    const flood = '(do ((i 0 (+ i 1))) ((= i 250000)) (print i))';
+    try {
+      const d = await Promise.race([W.k.run('hidden', flood), sleep(8000).then(() => null)]);
+      assert(d && d.status === 'ok', 'hidden: the cell ended: ' + J(d) + ', ' + W.stream('hidden').length + ' characters');
+      eq(held.length, 0, 'no frame asked for while hidden');
+      globalThis.document.hidden = false;
+      const e = await Promise.race([W.k.run('visible', flood), sleep(15000).then(() => null)]);
+      assert(e && e.status === 'ok', 'no frame: the cell ended: ' + J(e) + ', ' + W.stream('visible').length + ' characters');
+      assert(held.length > 0, 'frames asked for');
+      eq(W.stream('visible').length, W.stream('hidden').length, 'all of it');
+    } finally {
+      W.k.dispose();
+      delete globalThis.requestAnimationFrame;
+      if (!had) delete globalThis.document;
+    }
+  });
+
+  await check('C27 a cell that ends without a result gets an error object of its own each time', async () => {
+    const F = fakeClient();
+    try {
+      const f = await F.boot();
+      const errors = [];
+      for (const id of ['n1', 'n2']) {
+        const p = F.k.run(id, '1');
+        f.events({ ev: 'start', rid: F.rid(), name: 'x' });
+        f.state(BUSY);
+        f.state(IDLE);                  // (no done)
+        const d = await p;
+        eq(d.status, 'error', id + ' status');
+        errors.push(d.error);
+        d.error.text = 'changed by the page';
+        d.error.chain.push({ where: 'page' });
+      }
+      assert(errors[0] !== errors[1], 'two objects');
+      eq([errors[1].text, errors[1].chain], ['changed by the page', [{ where: 'page' }]], 'the second as changed');
+      const p = F.k.run('n3', '1');
+      f.events({ ev: 'start', rid: F.rid(), name: 'x' }, { ev: 'bad-request', text: 'x' });
+      f.state(IDLE);
+      eq([(await p).error.text, (await p).error.chain], ['Error: the cell ended without reporting a result', []],
+         'a fresh one');
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C28 a display without data shows nothing, not "undefined"', async () => {
+    const F = fakeClient();
+    try {
+      const f = await F.boot();
+      const p = F.k.run('dd', '1');
+      const rid = F.rid();
+      f.events({ ev: 'start', rid, name: 'x' },
+               { ev: 'display', rid, mime: 'text/plain', id: null, size: 5000000 },
+               { ev: 'display', rid, mime: 'text/html', data: null, id: 'k' },
+               { ev: 'lazy-open', rid, sid: 1, parent: null },
+               { ev: 'lazy-item', rid, sid: 1, mime: 'text/plain' },
+               { ev: 'lazy-end', rid, sid: 1, how: 'end' },
+               { ev: 'done', rid, status: 'ok', values: [] });
+      await p;
+      const ds = F.cells.dd.filter(e => e.type === 'display');
+      eq(ds.map(e => [e.mime, e.data, e.size]), [['text/plain', '', 5000000], ['text/html', '', undefined]], 'displays');
+      eq(F.cells.dd.filter(e => e.type === 'lazy' && e.op === 'item').map(e => e.data), [''], 'the lazy item');
+      f.events({ ev: 'display', rid: null, mime: 'text/plain', id: null });
+      eq(F.logs.filter(([k]) => k === 'stdout'), [['stdout', '\n']], 'with no cell, logged');
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C29 display, clear and lazy events go strictly by rid; an attributed callback\'s to its cell', async () => {
+    const F = fakeClient();
+    try {
+      const f = await F.boot();
+      const pa = F.k.run('ra', '1');
+      const a = F.rid();
+      f.events({ ev: 'start', rid: a, name: 'x' }, { ev: 'done', rid: a, status: 'ok', values: [] });
+      await pa;
+      const pb = F.k.run('rb', '2');
+      const b = F.rid();
+      const shown = id => (F.cells[id] || []).filter(e => e.type === 'display' || e.type === 'clear' || e.type === 'lazy')
+            .map(e => e.type + (e.data !== undefined ? ':' + e.data : '') + (e.async ? ' (async)' : ''));
+      const p0 = F.logs.filter(([k]) => k === 'protocol').length;
+      f.events({ ev: 'display', rid: b, mime: 'text/plain', data: 'before its start', id: null });
+      f.events({ ev: 'start', rid: b, name: 'x' },
+               { ev: 'display', rid: a, mime: 'text/plain', data: 'of another rid', id: null },
+               { ev: 'clear', rid: a },
+               { ev: 'display', rid: 77, mime: 'text/plain', data: 'of no cell', id: null },
+               { ev: 'lazy-open', rid: a, sid: 1, parent: null },
+               { ev: 'display', rid: b, mime: 'text/plain', data: 'its own', id: null },
+               { ev: 'async-start', rid: a },
+               { ev: 'display', rid: a, mime: 'text/plain', data: 'the callback\'s', id: null },
+               { ev: 'clear', rid: a },
+               { ev: 'async-done', rid: a, status: 'ok' },
+               { ev: 'display', rid: null, mime: 'text/plain', data: 'the csirc\'s', id: null },
+               { ev: 'done', rid: b, status: 'ok', values: [] });
+      eq((await pb).status, 'ok', 'b ends');
+      eq(shown('rb'), ['display:its own'], 'b shows its own only');
+      eq(shown('ra'), ['display:the callback\'s (async)', 'clear (async)'], 'a, its callback\'s');
+      const protocol = F.logs.filter(([k]) => k === 'protocol').slice(p0).map(([, t]) => t);
+      eq(protocol.length, 5, 'logged: ' + J(protocol));
+      assert(protocol.every(t => t.length <= 203) && /not started/.test(protocol[0]), 'texts: ' + J(protocol));
+      assert(F.logs.some(([k, t]) => k === 'stdout' && t === 'the csirc\'s\n'), 'a null rid\'s is logged');
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C30 a done of another rid is logged and ignored: the cell goes on', async () => {
+    const F = fakeClient();
+    try {
+      const f = await F.boot();
+      const pa = F.k.run('fa', '1');
+      const pb = F.k.run('fb', '2');
+      const a = F.rid();
+      let ended = null;
+      pa.then(d => { ended = d; });
+      f.events({ ev: 'start', rid: a, name: 'x' },
+               { ev: 'done', rid: a + 40, status: 'error', error: { text: 'Error: forged' } },
+               { ev: 'done', rid: String(a), status: 'ok', values: ['"a string rid"'] });
+      await sleep(20);
+      eq([ended, F.k.current, F.k.queueLength], [null, 'fa', 1], 'fa still runs, fb waits');
+      eq(F.logs.filter(([k]) => k === 'protocol').map(([, t]) => t),
+         ['done for rid ' + (a + 40) + ', current ' + a, 'done for rid ' + a + ', current ' + a], 'logged');
+      f.events({ ev: 'done', rid: a, status: 'ok', values: ['1'] });
+      eq([(await pa).status, (await pa).values], ['ok', ['1']], 'fa ends with its own');
+      const b = F.rid();
+      eq(b, a + 1, 'fb runs');
+      f.events({ ev: 'start', rid: b, name: 'x' }, { ev: 'done', rid: b, status: 'ok', values: ['2'] });
+      eq((await pb).values, ['2'], 'fb');
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C31 what is logged of an event is clipped; a line that is no event is logged as such', async () => {
+    const F = fakeClient();
+    try {
+      const f = await F.boot();
+      const long = 'y'.repeat(5000);
+      f.events({ ev: 'what', text: long }, long, '[{"ev":"done"}]', '{"rid":1}', '{"ev":5}', 'null', '7',
+               { ev: 'bad-request', text: long });
+      const protocol = F.logs.filter(([k]) => k === 'protocol').map(([, t]) => t);
+      eq(protocol.length, 8, 'all logged: ' + J(protocol).slice(0, 300));
+      assert(protocol.every(t => t.length <= 220), 'clipped: ' + J(protocol.map(t => t.length)));
+      assert(/^\{"ev":"what","text":"y+\.\.\.$/.test(protocol[0]), 'unknown: ' + protocol[0].slice(0, 40));
+      assert(/^not JSON: y{200}\.\.\.$/.test(protocol[1]), 'not JSON: ' + protocol[1].slice(0, 40));
+      eq(protocol.slice(2, 7), ['not an event: [{"ev":"done"}]', 'not an event: {"rid":1}', 'not an event: {"ev":5}',
+                                'not an event: null', 'not an event: 7'], 'not events');
+      assert(/^bad request: y{200}\.\.\.$/.test(protocol[7]), 'bad request: ' + protocol[7].slice(0, 40));
+      eq(F.k.state, 'idle', 'idle');
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C31b rids and mimes logged are clipped; a message that is no object is dropped', async () => {
+    const F = fakeClient();
+    try {
+      const f = await F.boot();
+      const p0 = F.logs.length, long = 'r'.repeat(5000);
+      f.send(null);
+      f.send(7);
+      f.events({ ev: 'display', rid: 5, mime: long, data: 'x', id: null });
+      const p = F.k.run('cl', '1');
+      const rid = F.rid();
+      f.events({ ev: 'start', rid, name: 'x' },
+               { ev: 'done', rid: long, status: 'ok', values: [] },
+               { ev: 'display', rid: long, mime: 'text/plain', data: 'x', id: null },
+               { ev: 'async-start', rid: long },
+               { ev: 'async-done', rid: long + 'x', status: 'ok' },
+               { ev: 'async-done', rid: long, status: 'error', error: 'boom' },
+               { ev: 'done', rid, status: 'ok', values: ['1'] });
+      eq((await p).status, 'ok', 'the cell ends');
+      const logs = F.logs.slice(p0);
+      const protocol = logs.filter(([k]) => k === 'protocol').map(([, t]) => t);
+      eq(protocol.length, 5, 'logged: ' + J(protocol).slice(0, 400));
+      assert(protocol.every(t => t.length <= 250 && /r{40}\.\.\./.test(t)), 'clipped: ' + J(protocol.map(t => t.length)));
+      assert(!logs.some(([k]) => k === 'stderr'), 'an error that is no object is not logged: ' + J(logs).slice(0, 400));
+      eq(F.k.state, 'idle', 'idle');
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C32 done takes only the fields of a done, of their types', async () => {
+    const F = fakeClient({ stopOnError: false });
+    try {
+      const f = await F.boot();
+      const keys = ['type', 'status', 'count', 'ms', 'wallMs', 'values', 'error', 'module', 'code', 'reason', 'message'];
+      const p = F.k.run('al', '1');
+      const rid = F.rid();
+      f.events({ ev: 'start', rid, name: 'x' },
+               { ev: 'done', rid, status: 'ok', type: 'forged', count: 99, wallMs: -5, ms: 'x',
+                 values: [1, 'b', null], error: 'a string', module: 5, extra: 1, resolve: 2 });
+      const d = await p;
+      assert(Object.keys(d).every(k => keys.includes(k)), 'keys: ' + J(Object.keys(d)));
+      eq([d.type, d.status, d.count, d.ms, d.values, d.error, d.module], ['done', 'ok', 1, null, ['1', 'b', 'null'], null, null],
+         'fields');
+      assert(Number.isInteger(d.wallMs) && d.wallMs >= 0, 'wallMs ' + d.wallMs);
+      const q = F.k.run('al2', '2');
+      const r2 = F.rid();
+      f.events({ ev: 'start', rid: r2, name: 'x' },
+               { ev: 'done', rid: r2, status: 'error', ms: 12, values: 'abc', module: 'm',
+                 error: { text: 'Error: e', chain: [] } });
+      const e = await q;
+      eq([e.status, e.ms, e.values, e.module, e.error.text], ['error', 12, null, 'm', 'Error: e'], 'kept');
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C33 a crash before ready makes the kernel unavailable, not dead', async () => {
+    const F = fakeClient();
+    try {
+      const st = F.k.start();
+      const f = await F.spawned(1);
+      const p = F.k.run('cr', '1');
+      f.send({ type: 'crash', message: 'the module could not be instantiated' });
+      let why = null;
+      await st.catch(e => { why = e; });
+      eq(F.k.state, 'unavailable', 'state');
+      eq(why && why.reason, 'the module could not be instantiated', 'start() rejects');
+      eq((await p).reason, 'kernel unavailable', 'the queue');
+      assert(!F.logs.some(([k]) => k === 'kernel'), 'not "kernel crashed": ' + J(F.logs));
+      // (after ready, a crash is the kernel's: dead)
+      const p2 = F.k.run('cr2', '1');
+      const g = await F.spawned(2);
+      g.send({ type: 'ready' });
+      g.send({ type: 'crash', message: 'later' });
+      eq([F.k.state, (await p2).reason], ['dead', 'kernel crashed'], 'after ready');
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C34 a restart while an ack is pending: the new kernel\'s output is acked, the old one\'s acks dropped', async () => {
+    const later = [];
+    const F = fakeClient({ schedule: f => later.push(f) });
+    try {
+      const f = await F.boot();
+      f.send({ type: 'output', fd: 1, text: 'abc' });
+      eq(later.length, 1, 'one ack pending');
+      const r = F.k.restart();
+      const g = await F.spawned(2);
+      g.send({ type: 'ready' });
+      g.events({ ev: 'hello', proto: 1, version: 'stand-in' });
+      await r;
+      g.send({ type: 'output', fd: 2, text: 'de' });
+      while (later.length) later.shift()();
+      eq(f.acks(), 0, 'the old worker gets none');
+      eq(g.acks(), J({ ev: 'hello', proto: 1, version: 'stand-in' }).length + 1 + 2, 'the new one gets all of its own');
+      g.send({ type: 'output', fd: 1, text: 'xyz' });
+      while (later.length) later.shift()();
+      eq(g.posted.filter(m => m.type === 'ack').pop().bytes, 3, 'and goes on');
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C35 the worker\'s error comes after the messages before it; one it cannot decode is logged', async () => {
+    const F = fakeClient();
+    try {
+      const f = await F.boot();
+      // a page whose callback made the worker fail while a message of
+      // it was being handled
+      F.hook = (id, ev) => { if (ev.type === 'display') f.error('the worker failed'); };
+      const p = F.k.run('oe', '1');
+      const rid = F.rid();
+      f.events({ ev: 'start', rid, name: 'x' },
+               { ev: 'display', rid, mime: 'text/plain', data: 'shown', id: null },
+               { ev: 'done', rid, status: 'ok', values: ['1'] });
+      const d = await p;
+      eq([d.status, d.values], ['ok', ['1']], 'the cell ends with its done');
+      eq(F.k.state, 'dead', 'then the kernel crashed');
+      assert(F.logs.some(([k, t]) => k === 'kernel' && t === 'kernel crashed: the worker failed'), 'logged ' + J(F.logs));
+      assert(!F.logs.some(([k]) => k === 'protocol'), 'no protocol error: ' + J(F.logs));
+      F.hook = null;
+      const g = await F.boot();
+      assert(typeof g.onmessageerror === 'function', 'onmessageerror is handled');
+      g.onmessageerror({ data: null });
+      eq(F.logs.filter(([k]) => k === 'protocol').map(([, t]) => t), ['a message of the worker could not be decoded'],
+         'logged');
+      eq(F.k.state, 'idle', 'idle');
+    } finally { F.k.dispose(); }
+  });
+
+  await check('C36 a kernel unavailable while a cell runs ends it crashed, and the callbacks running killed', async () => {
+    const F = fakeClient();
+    try {
+      // (hello before ready: the worker can still fail as one that
+      // could not start)
+      const st = F.k.start();
+      const f = await F.spawned(1);
+      f.events({ ev: 'hello', proto: 1, version: 'stand-in' });
+      await st;
+      const pa = F.k.run('ua', '1');
+      const a = F.rid();
+      f.events({ ev: 'start', rid: a, name: 'x' }, { ev: 'done', rid: a, status: 'ok', values: [] });
+      await pa;
+      const pb = F.k.run('ub', '2');
+      const pc = F.k.run('uc', '3');
+      const b = F.rid();
+      f.events({ ev: 'start', rid: b, name: 'x' }, { ev: 'async-start', rid: a });
+      f.error('the worker failed');
+      const d = await Promise.race([pb, sleep(2000).then(() => null)]);
+      assert(d, 'the cell ends');
+      eq([d.status, d.message], ['crashed', 'the worker failed'], 'crashed');
+      eq((await pc).reason, 'kernel unavailable', 'the queue');
+      eq(F.async('ua').map(e => e.op + ':' + (e.status || '')), ['start:', 'done:killed'], 'the callback');
+      eq(F.k.state, 'unavailable', 'state');
+    } finally { F.k.dispose(); }
+  });
+}
+
 (async () => {
   const t0 = now();
   if (eggsOnly) await eggs();
@@ -2251,6 +2767,7 @@ async function partC() {
     await partL();
     await partK();
     await partC();
+    await partCK();
   }
   console.log('# ' + passes + ' passed, ' + failures + ' failed in ' +
               ((now() - t0) / 1000).toFixed(1) + ' s');

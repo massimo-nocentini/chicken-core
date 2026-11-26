@@ -444,10 +444,14 @@ _/        _/    _/    _/    _/        _/  _/    _/        _/    _/_/
       cell.  Output streams in while a cell runs (keeping the first
       and last 512 KB of its text and 500 of its outputs, with a
       note saying how much was left out), a cell can read
-      stdin (a field opens under it), and Stop interrupts it; a
-      long primitive that does not yield (a huge bignum) is ended
-      by restarting the kernel after 3 s, which loses its state,
-      also when it follows a "sleep" or a read in the same cell.
+      stdin (a field opens under it), and Stop interrupts it: the
+      cell must end within 3 s of Stop (what it prints on its way
+      out extends that, up to 10 s after the Stop; a second Stop
+      does not), or the kernel is restarted, which loses its
+      state.  So a long primitive that does not yield (a huge
+      bignum) is ended, also when it follows a "sleep" or a read
+      in the same cell, and so is a cell that handles the
+      interrupt and goes on.
       An incomplete cell (an unclosed paren or string, a quote or
       "#;" at its end, comments aside) evaluates nothing.
       Markdown cells hold text.  "(import notebook)" provides rich
@@ -478,7 +482,9 @@ _/        _/    _/    _/    _/        _/  _/    _/        _/    _/_/
       records) prints
       "(0 1 2 3" and on, element by element, until it ends or Stop
       ends it.  Stop is no error there: the elements printed stay,
-      the stream closes with " ...)", and the cell ends "ok".  An
+      the stream closes with " ...)", and the cell ends "ok" (in
+      the notebook, a value of the cell after the stream that is a
+      promise is then not forced: it shows "#<promise>").  An
       element that is a promise is printed so in turn, and a promise
       that forces to anything else prints "#<promise V>" (V its
       value; csi elsewhere writes "#<promise>").  While a stream
@@ -629,7 +635,11 @@ _/        _/    _/    _/    _/        _/  _/    _/        _/    _/_/
 
       The
       notebook is saved in the browser (outputs up to 64 KB per
-      cell) and can be exported
+      cell); a save the page cannot read (of a later version, say)
+      is kept aside, with Download in its notice, and the example
+      is loaded in its place; when it cannot be kept (another is
+      kept already), autosave pauses until "Replace it".  It can
+      be exported
       and imported as a ".scm" file (cells start at ";; %%" lines,
       text cells at ";; %% [markdown]", JavaScript cells at ";; %%
       [javascript]", with their lines commented; "csi -s" runs it

@@ -633,11 +633,18 @@
 	(cond ((eof-object? x)
 	       (set! form "print")
 	       (and (not (and (pair? vals) (eq? (car vals) (##core#undefined))))
-		    (map (lambda (v)
-			   (cond ((##webnb#display? v) v)
-				 ((##sys#structure? v 'promise) (show-lazy v))
-				 (else (print-to-string v))))
-			 vals)))
+		    ;; (in order; once Stop ended a stream, the promises
+		    ;; after it are not forced)
+		    (let show ((vs vals) (stopped #f))
+		      (if (null? vs)
+			  '()
+			  (let* ((v (car vs))
+				 (promise? (##sys#structure? v 'promise))
+				 (s (cond ((##webnb#display? v) v)
+					  ((not promise?) (print-to-string v))
+					  (stopped (unforced-text v))
+					  (else (show-lazy v)))))
+			    (cons s (show (cdr vs) (or stopped (and promise? lazy-stopped)))))))))
 	      ((and (pair? x) (eq? 'unquote (car x)))
 	       ;; a command reads its arguments from P
 	       (when after (restore-port-state! p after))
@@ -1144,16 +1151,23 @@
 ;
 ;   {"ev":"lazy-end","rid":R,"sid":SID,"how":"end"|"stopped"}
 ;
-; "stopped" when Stop ended it (the cell then ends "ok").  An error
-; while it is forced ends the cell without its lazy-end.  The page may
-; pause it, have the next element or go on (webrepl_lazy).  A promise
-; that is no stream is a value "#<promise V>", or such an item.
+; "stopped" when Stop ended it (the cell then ends "ok", and a value
+; of it after the stream that is a promise is not forced: it is the
+; text "#<promise>").  An error while it is forced ends the cell
+; without its lazy-end.  The page may pause it, have the next element
+; or go on (webrepl_lazy).  A promise that is no stream is a value
+; "#<promise V>", or such an item.
 
 (define lazy-shown (##sys#make-structure 'webnb-lazy-shown))
+(define lazy-stopped #f)		; whether Stop ended the last one shown
 (define lazy-seq 0)			; the SID of the last stream
 (define lazy-open '())			; the SIDs of those open, innermost first
 
 (define (lone-text v) (string-append "#<promise " (print-to-string v) ">"))
+
+;; promise X as it is, not forced
+(define (unforced-text x)
+  (with-output-to-string (lambda () (##sys#print x #t (current-output-port)))))
 
 (define (lazy-item! d dot?)
   (let ((data (##sys#slot d 2)))
@@ -1163,29 +1177,32 @@
 	(event! "lazy-item" "rid" active "sid" (car lazy-open) "mime" (##sys#slot d 1)
 		"data" data "dot" dot?))))
 
-;; X, a promise -> lazy-shown, or the text of a promise that is no stream
+;; X, a promise -> lazy-shown, or the text of a promise that is no
+;; stream; lazy-stopped tells whether Stop ended it
 (define (show-lazy x)
   (let ((text #f))
     (define (item e dot?)
       (lazy-item! (if (##webnb#display? e) e (##webnb#text (print-to-string e))) dot?))
     (set! lazy-open '())
-    (##webio#print-lazy
-     x
-     (lambda ()
-       (set! lazy-seq (fx+ lazy-seq 1))
-       (event! "lazy-open" "rid" active "sid" lazy-seq
-	       "parent" (and (pair? lazy-open) (car lazy-open)))
-       (set! lazy-open (cons lazy-seq lazy-open)))
-     (lambda (e) (item e #f))
-     (lambda (e) (item e #t))
-     (lambda (v)
-       (if (pair? lazy-open)
-	   (lazy-item! (##webnb#text (lone-text v)) #f)
-	   (set! text (lone-text v))))
-     (lambda (stopped?)
-       (event! "lazy-end" "rid" active "sid" (car lazy-open)
-	       "how" (if stopped? "stopped" "end"))
-       (set! lazy-open (cdr lazy-open))))
+    (set! lazy-stopped #f)
+    (unless (##webio#print-lazy
+	     x
+	     (lambda ()
+	       (set! lazy-seq (fx+ lazy-seq 1))
+	       (event! "lazy-open" "rid" active "sid" lazy-seq
+		       "parent" (and (pair? lazy-open) (car lazy-open)))
+	       (set! lazy-open (cons lazy-seq lazy-open)))
+	     (lambda (e) (item e #f))
+	     (lambda (e) (item e #t))
+	     (lambda (v)
+	       (if (pair? lazy-open)
+		   (lazy-item! (##webnb#text (lone-text v)) #f)
+		   (set! text (lone-text v))))
+	     (lambda (stopped?)
+	       (event! "lazy-end" "rid" active "sid" (car lazy-open)
+		       "how" (if stopped? "stopped" "end"))
+	       (set! lazy-open (cdr lazy-open))))
+      (set! lazy-stopped #t))
     (or text lazy-shown)))
 
 
