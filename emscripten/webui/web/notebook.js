@@ -305,7 +305,8 @@
     }
     if (state === 'starting') { pendingNoted = false; kernelRuns++; }
     if (state === 'idle' && kernel && kernel.info) {
-      $('nb-info').textContent = E.brand.name + ' ' + kernel.info.version + ' · ' + P.ARCH;
+      $('nb-info').textContent = E.notebook.kernelInfo ? E.notebook.kernelInfo(kernel.info, P.ARCH)
+        : E.brand.name + ' ' + kernel.info.version + ' · ' + P.ARCH;
       nb.engineVersion = kernel.info.version;
     }
     lazyControls();
@@ -708,17 +709,23 @@
     for (const v of values) addOutput(cell, { k: 'value', text: String(v) });
   }
 
+  // the call history of an error, as the engine names it
+  const TRACE_LABEL = (E && E.notebook && E.notebook.traceLabel) || 'Call history';
+  // the code cell that ran as In[N] in kernel K
+  const ranAs = (n, k) => nb.cells.find(c => c.type === 'code' && c.runCount === n && c.runKernel === k) || null;
   function renderError(cell, e) {
     const box = h('div', { class: 'nb-error' });
     const incomplete = /^Incomplete input:/.test(e.text);
     const msg = h('p', { class: 'nb-error-msg' }, h('span', { class: 'tag', text: incomplete ? 'Incomplete' : 'Error' }),
                   String(e.text).replace(/^Error:\s*/, '').replace(/\s+$/, ''));
     box.appendChild(msg);
+    // (form "print": the error came from showing the cell's values)
+    if (e.form === 'print') box.appendChild(h('p', { class: 'nb-error-form', text: 'while showing the cell\'s values' }));
     // (a frame as the kernel sent it: any of its fields may be missing,
     // or it may be no object at all)
     const chain = Array.isArray(e.chain) ? e.chain.map(f => (f && typeof f === 'object' ? f : {})) : [];
     if (chain.length) {
-      const det = h('details', { class: 'nb-trace' }, h('summary', { text: 'Call history (' + chain.length + ')' }));
+      const det = h('details', { class: 'nb-trace' }, h('summary', { text: TRACE_LABEL + ' (' + chain.length + ')' }));
       const ol = h('ol');
       const hide = f => !!FRAMES && !!FRAMES.frameHidden(f);
       const hidden = chain.filter(hide).length;
@@ -732,8 +739,16 @@
           if (m && Number(m[1]) === cell.count) {
             where = h('button', { class: 'where', type: 'button', title: 'Show line ' + m[2], text: at });
             where.addEventListener('click', () => selectLine(cell, Number(m[2])));
+          } else if (m && cell.runKernel != null) {
+            // another cell's line, of the kernel this cell ran in
+            where = h('button', { class: 'where', type: 'button', title: 'Show line ' + m[2] + ' of In[' + m[1] + ']', text: at });
+            where.addEventListener('click', () => {
+              const target = ranAs(Number(m[1]), cell.runKernel);
+              if (target) selectLine(target, Number(m[2]));
+              else announce('In[' + m[1] + '] is not in the notebook any more');
+            });
           } else where = h('span', { class: 'where', text: at });
-          // (the frames of the cell's own code, as lua's notebook marks them)
+          // (the frames of the cell's own code, marked as such)
           const own = 'In[' + cell.count + ']', here = cell.count != null && (at === own || at.startsWith(own + ':'));
           ol.appendChild(h('li', { class: [last && 'last', here && 'here'].filter(Boolean).join(' ') || null }, where,
                            h('span', { class: 'form', text: String(f.form || f.proc || '') + (last ? '   <--' : '') })));
@@ -1081,7 +1096,7 @@
     kind.addEventListener('click', () => setType(cell, cell.type === 'code' ? 'markdown' : 'code'));
     del.addEventListener('click', () => deleteCell(cell));
     showOut.addEventListener('click', () => toggleOutput(cell));
-    src.addEventListener('input', () => onEdit(cell));
+    src.addEventListener('input', e => onEdit(cell, e));
     // while an IME composes, the editor shows its own text: the browser
     // draws the composition in the text's color, over the overlay
     src.addEventListener('compositionstart', () => editor.classList.add('ime'));
@@ -1194,9 +1209,12 @@
   }
   addEventListener('resize', resizeAll);
 
-  function onEdit(cell) {
+  function onEdit(cell, e) {
     const v = views.get(cell.id);
     cell.source = v.src.value;
+    // (a character typed: it may end a word that closes a block)
+    if (!reindenting && cell.type === 'code' && e && e.inputType === 'insertText' && e.data && e.data.length === 1)
+      typedDedent(cell, v.src, e.data);
     autosize(v);
     v.mark = 0;
     paint(cell, true);
@@ -1587,7 +1605,71 @@
     return true;
   }
 
+  // ---- a language's indentation (lang.indent: {opens(line) -> bool,
+  // closing (a RegExp: a line, up to the caret, that starts with what
+  // closes a block), typedCloser(before, ch) -> bool (the character CH
+  // typed after BEFORE, the line up to the caret, ends what closes a
+  // block)}), when it has one; without it a line opens when its
+  // brackets do (balance), and nothing closes
+
+  let reindenting = false;
+  const indentOf = cell => langOf(cell).indent || null;
+  const opensLine = (cell, line) => {
+    const ind = indentOf(cell);
+    return ind ? !!ind.opens(line) : langOf(cell).balance(line).depth > 0;
+  };
+  // The indentation of a line that closes a block: that of the line
+  // before it that is not blank, one level less, unless that line opened
+  // the block.
+  function closingIndent(cell, text, ls) {
+    for (let e = ls - 1; e >= 0;) {
+      const s = text.lastIndexOf('\n', e - 1) + 1;
+      const line = text.slice(s, e);
+      if (line.trim()) return Math.max(0, /^[ \t]*/.exec(line)[0].length + (opensLine(cell, line) ? 2 : 0) - 2);
+      e = s - 1;
+    }
+    return 0;
+  }
+  // takes the line of TA starting at LS back to its closing indentation,
+  // if it is deeper; keeps the browser's undo history
+  function dedentLine(cell, ta, ls) {
+    const v = ta.value, a = ta.selectionStart;
+    const cur = /^[ \t]*/.exec(v.slice(ls))[0].length;
+    const want = closingIndent(cell, v, ls);
+    if (cur <= want) return;
+    reindenting = true;
+    try {
+      ta.setSelectionRange(ls, ls + cur);
+      if (want) insertText(ta, ' '.repeat(want));
+      else deleteText(ta);
+    } finally { reindenting = false; }
+    const pos = Math.max(ls + want, a - (cur - want));
+    ta.setSelectionRange(pos, pos);
+  }
+  // the character that ends what closes a block, typed at the start of a
+  // line, takes the line back
+  function typedDedent(cell, ta, ch) {
+    const ind = indentOf(cell);
+    if (!ind) return;
+    const v = ta.value, a = ta.selectionStart;
+    if (a !== ta.selectionEnd) return;
+    const ls = v.lastIndexOf('\n', a - 1) + 1;
+    if (ind.typedCloser(v.slice(ls, a), ch)) {
+      dedentLine(cell, ta, ls);
+      cell.source = ta.value;
+    }
+  }
+
   // the text editing helpers keep the browser's undo history when they can
+  function deleteText(ta) {
+    if (ta.selectionStart === ta.selectionEnd) return;
+    let ok = false;
+    try { ok = document.execCommand('delete', false); } catch (e) { ok = false; }
+    if (!ok) {
+      ta.setRangeText('', ta.selectionStart, ta.selectionEnd, 'end');
+      ta.dispatchEvent(new Event('input'));
+    }
+  }
   function insertText(ta, text) {
     let ok = false;
     try { ok = document.execCommand('insertText', false, text); } catch (e) { ok = false; }
@@ -1620,12 +1702,18 @@
     const v = ta.value, a = ta.selectionStart, b = ta.selectionEnd;
     if (e.key === 'Escape') { e.preventDefault(); commandMode(cell); tabOut = cell.id; return; }
     if (e.key === 'Enter' && !e.shiftKey && !mod && !e.altKey && !e.isComposing && cell.type === 'code') {
+      // a line that closes a block goes back first (the language's
+      // indent), then the new line is indented as this one, one level
+      // more if it opens one
       e.preventDefault();
-      const ls = v.lastIndexOf('\n', a - 1) + 1;
-      const line = v.slice(ls, a);
+      let ls = v.lastIndexOf('\n', a - 1) + 1;
+      const ind = indentOf(cell);
+      if (ind && a === b && ind.closing.test(v.slice(ls, a))) dedentLine(cell, ta, ls);
+      const w = ta.value, c = ta.selectionStart;
+      ls = w.lastIndexOf('\n', c - 1) + 1;
+      const line = w.slice(ls, c);
       const indent = /^[ \t]*/.exec(line)[0];
-      const open = langOf(cell).balance(line).depth > 0;
-      insertText(ta, '\n' + indent + (open ? '  ' : ''));
+      insertText(ta, '\n' + indent + (opensLine(cell, line) ? '  ' : ''));
       return;
     }
     if (e.key === 'Tab' && !mod && !e.altKey) {
@@ -2157,8 +2245,9 @@
   // buttons; it is serialized, never assembled from strings, and read
   // back before it is saved (see settle).  Its style is the page's own
   // rules for these parts, taken from the text of index.html's <style
-  // id="page-style"> (the code as the editor shows it: CSS_CODE), and a
-  // few for the layout of a static page.
+  // id="page-style"> and of its stylesheet <link id="nb-style"> when it
+  // has one (the code as the editor shows it: CSS_CODE), and a few for
+  // the layout of a static page.
   const HTML_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
   const HTML_SYN_MAX = 1024 * 1024;
   // the page's rules kept: tokens, the cells, their counts and status
@@ -2221,6 +2310,21 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
     out.push(t.slice(start));
     return out.map(s => s.trim().replace(/\s+/g, ' '));
   }
+  // the text of the page's stylesheet (nb-style), fetched when the tab
+  // loads: the source, not the CSSOM, which the rules are read as (see
+  // cssBlocks); its CSSOM's rules until it came
+  let sheetText = null;
+  (function fetchSheet() {
+    const link = $('nb-style');
+    if (!link || typeof fetch !== 'function') return;
+    fetch(link.href).then(r => (r.ok ? r.text() : null)).then(t => { if (t) sheetText = t; }).catch(() => {});
+  })();
+  function sheetCss() {
+    if (sheetText) return sheetText;
+    const link = $('nb-style');
+    if (!link) return '';
+    try { return [...link.sheet.cssRules].map(r => r.cssText).join('\n'); } catch (e) { return ''; }
+  }
   function exportCss() {
     const style = document.getElementById('page-style'), light = [];
     const keep = text => {
@@ -2242,7 +2346,8 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(
       }
       return out;
     };
-    const out = style ? keep(style.textContent.replace(/\/\*[\s\S]*?\*\//g, '')) : [];
+    const strip = t => t.replace(/\/\*[\s\S]*?\*\//g, '');
+    const out = [...(style ? keep(strip(style.textContent)) : []), ...keep(strip(sheetCss()))];
     // printed light, whatever the color scheme: no dark page on paper
     if (light.length) out.push('@media print {\n  :root:not([data-theme="light"]) { ' + light.join(' ') + ' }\n}');
     return out.join('\n') + EXPORT_CSS + '\n';
