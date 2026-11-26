@@ -31,10 +31,12 @@ CHICKEN: what is the engine's comes from the engine's own scripts, its
                   other
     tests/        the checks that need no engine (make check)
 
-Every script is UMD: a global under `WasmWeb` in the page and in
-workers (the old `Chicken*` names are aliases for now), and a CommonJS
-module in node where it needs no DOM.  A script needs only those of
-its own directory.  The page has them flat, beside its `index.html`.
+Each script registers a global under `WasmWeb` in the page (and in
+workers, those a worker loads); the old `Chicken*` names are aliases
+for now.  Those that need no DOM are UMD, also CommonJS modules in
+node, where a module `require`s only modules of its own directory.
+`repl.js`, `notebook.js` and `sessions.js` are the page's only.  The
+page has the scripts flat, beside its `index.html`.
 
 ## What the engine provides
 
@@ -50,7 +52,8 @@ its own directory.  The page has them flat, beside its `index.html`.
   `session-store.js`, `package-check.js`, the engine's extensions,
   `js-lexer.js`, `notebook-lib.js`, `percent-format.js`, the languages,
   `engine-page.js`, `repl.js`, `nb-kernel.js`, `notebook.js`,
-  `sessions.js`.
+  `sessions.js` (a page leaves out those of `web/opt/` it does not
+  use).
 
 ## Use in a project
 
@@ -69,7 +72,8 @@ The last sends a fix made in the project back here.  The build copies
     make check
 
 runs `tests/neutral-check.js` and loads each module that needs no
-page in node.  The checks with an engine are the engine's: chicken-core
+page in node.  The neutrality check reads the scripts for CHICKEN's
+words; an engine that adopts them adds its own.  The checks with an engine are the engine's: chicken-core
 runs its harnesses and its Playwright suite over the page it builds
 (`make wasm-check`).
 
