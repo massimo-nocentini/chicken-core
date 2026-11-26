@@ -3032,6 +3032,33 @@ async function partCK() {
        [...protocol(['csirc', 'csirc', 'csirc', 'csirc']), 'init: bad init', 'init: LUA_INIT failed', 'init: LUA_INIT ran',
         ...protocol(evs.slice(7).map(e => e.ev))], 'another engine\'s');
   });
+
+  await check('C40 output on a descriptor but 1, 2 and 3 is dropped; a display of rid 0 is the startup\'s; hello\'s arch is kept', async () => {
+    const F = fakeClient();
+    try {
+      const p0 = F.k.start();
+      const f = await F.spawned(1);
+      f.send({ type: 'ready' });
+      // (an engine whose prompt is on fd 4, and whose startup's rid is 0)
+      f.send({ type: 'output', fd: 4, text: '> ' });
+      f.events({ ev: 'display', rid: 0, mime: 'text/plain', data: 'from the init', id: null },
+               { ev: 'hello', proto: 1, version: 'stand-in', arch: 'wasm32' });
+      await p0;
+      eq(F.k.info.arch, 'wasm32', 'arch');
+      eq(F.logs.filter(([k]) => k === 'stdout'), [['stdout', 'from the init\n']], 'the startup\'s display, logged');
+      const p = F.k.run('fd', '1');
+      const rid = F.rid();
+      f.events({ ev: 'start', rid, name: 'x' });
+      f.send({ type: 'output', fd: 1, text: 'out' });
+      f.send({ type: 'output', fd: 4, text: '>> ' });
+      f.send({ type: 'output', fd: 2, text: 'err' });
+      f.events({ ev: 'done', rid, status: 'ok', values: [] });
+      await p;
+      eq(F.cells.fd.filter(e => e.type === 'stream').map(e => e.name + ':' + e.text), ['stdout:out', 'stderr:err'], 'streams');
+      assert(!F.logs.some(([, x]) => /> /.test(x)), 'the prompts, logged nowhere: ' + J(F.logs));
+      eq(F.logs.filter(([k]) => k === 'protocol'), [], 'no protocol errors');
+    } finally { F.k.dispose(); }
+  });
 }
 
 (async () => {

@@ -1050,6 +1050,40 @@ async function runBrowser(name) {
     }
   });
 
+  await check(P + 'REPL: Enter in a field of Settings saves; Escape then closes without saving again', async () => {
+    const open = async () => {
+      await page.click('#settings-btn');
+      await page.waitForSelector('#settings[open]');
+    };
+    const closed = () => page.waitForFunction(() => !document.getElementById('settings').open);
+    try {
+      await open();
+      await page.fill('#set-args', '-e (exit(+(*)41))');
+      await mark();
+      await page.press('#set-args', 'Enter');
+      await closed();
+      await waitStatus('exited', 60000);
+      await waitSince(/process exited \(code 42\)/);
+      assert(await page.evaluate(() => localStorage.getItem('chicken-repl.args')) === '-e (exit(+(*)41))', 'saved');
+      // (the dialog's last close was a save: Escape must not be one)
+      await open();
+      await page.fill('#set-args', '-e (exit(+(*)40))');
+      await mark();
+      await page.keyboard.press('Escape');
+      await closed();
+      await page.waitForTimeout(300);
+      assert(!/restarting/.test((await term()).slice(markAt)), 'no restart: ' + JSON.stringify((await term()).slice(markAt)));
+      assert(await page.evaluate(() => localStorage.getItem('chicken-repl.args')) === '-e (exit(+(*)41))', 'not saved');
+    } finally {
+      await open();
+      await page.fill('#set-args', '');
+      await page.click('#settings .actions .btn.primary');
+      await closed();
+      await waitStatus('ready', 60000);
+      await waitTerm(/#;1> $/);
+    }
+  });
+
   await check(P + 'REPL: Arguments saved before quotes meant anything are rewritten once, to the same words', async () => {
     const K = ['chicken-repl.args', 'chicken-repl.args.version'];
     const old = await page.evaluate(K => K.map(k => localStorage.getItem(k)), K);
@@ -1580,6 +1614,40 @@ async function runBrowser(name) {
     await nbCell(i).locator('.nb-trace button.where', { hasText: 'In[' + n + ']:2' }).click();
     const sel = await nbSrc(i).evaluate(t => t.value.slice(t.selectionStart, t.selectionEnd));
     assert(sel === "  throw new Error('x')", 'line 2 selected: ' + JSON.stringify(sel));
+  });
+
+  await check(P + "notebook: a frame at another cell's line goes to it; one of a cell gone says so", async () => {
+    const a = await jsEval("function boomElsewhere() {\n  throw new Error('y')\n}\n'defined'");
+    const b = await jsEval('boomElsewhere()');
+    assert(await nbStatus(b) === 'error', 'status ' + await nbStatus(b));
+    const na = (await nbCountText(a)).replace(/\D/g, '');
+    await nbCell(b).locator('.nb-trace summary').click();
+    const there = nbCell(b).locator('.nb-trace button.where', { hasText: 'In[' + na + ']:2' });
+    assert(await there.count() === 1, 'a button for In[' + na + ']:2: ' + await nbOut(b));
+    await there.click();
+    const sel = await nbSrc(a).evaluate(t => t.value.slice(t.selectionStart, t.selectionEnd));
+    assert(sel === "  throw new Error('y')", 'line 2 of the other cell selected: ' + JSON.stringify(sel));
+    for (const k of [b, a]) {         // (b first: a's index stays)
+      await nbCell(k).focus();
+      await page.keyboard.press('d');
+      await page.keyboard.press('d');
+    }
+  });
+
+  await check(P + "notebook: an error while the cell's values are shown says so", async () => {
+    // (a promise of the values is forced as they are shown; CHICKEN's
+    // writer keeps a record printer's error in what it writes)
+    const i = await nbEval('(delay (error "while forced"))');
+    assert(await nbStatus(i) === 'error', 'status ' + await nbStatus(i));
+    const form = await nbCell(i).evaluate(li => (li.querySelector('.nb-error-form') || {}).textContent);
+    assert(form === "while showing the cell's values", 'the note: ' + JSON.stringify(form) + ' in ' + await nbOut(i));
+    const j = await nbEval('(car 1)');
+    assert(await nbCell(j).evaluate(li => !li.querySelector('.nb-error-form')), 'none for another error');
+    for (const k of [j, i]) {
+      await nbCell(k).focus();
+      await page.keyboard.press('d');
+      await page.keyboard.press('d');
+    }
   });
 
   await check(P + "notebook: a callback writes in its cell after it finished; a deleted cell's goes to the newest cell", async () => {
@@ -4068,8 +4136,9 @@ async function runBrowser(name) {
                 { where: 'In[89]:1', form: '(k)' }, { where: 'In[90]:1', form: '(g)' }] } });
       const rows = await g.$$eval(`#nb-cells > li:nth-child(${fi + 1}) .nb-trace li`, l => l.map(e =>
         [e.className, e.querySelector('.where').tagName, e.querySelector('.where').textContent, e.querySelector('.form').textContent].join(':')));
-      // (the cell's own frames are marked "here")
-      assert(rows.join('|') === ':SPAN::|:SPAN::|:SPAN::p1|:SPAN:3:(f 1)|here:BUTTON:In[90]:2:(h)|:SPAN:In[89]:1:(k)|' +
+      // (the cell's own frames are marked "here"; another cell's line is
+      // a link too, to the cell that ran as In[89] in this kernel)
+      assert(rows.join('|') === ':SPAN::|:SPAN::|:SPAN::p1|:SPAN:3:(f 1)|here:BUTTON:In[90]:2:(h)|:BUTTON:In[89]:1:(k)|' +
              'last here:BUTTON:In[90]:1:(g)   <--', 'rows: ' + rows.join('|'));
     });
 
