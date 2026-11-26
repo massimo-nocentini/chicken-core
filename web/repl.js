@@ -121,7 +121,11 @@
   // says it waits at the prompt the output ends with: an engine without
   // them has no prompt in its output
   const PROMPT_END = E.console.promptEnd || null;
-  const promptEnds = text => !!PROMPT_END && PROMPT_END.test(text);
+  // an engine that writes its prompt on a descriptor of its own
+  // (promptFd): the output there is the prompt, which ends the output
+  // when nothing came after it
+  const PROMPT_FD = E.console.promptFd == null ? null : E.console.promptFd;
+  const promptEnds = text => (PROMPT_END ? PROMPT_END.test(text) : PROMPT_FD !== null && lastCls === 'p');
   const promptOf = text => ((PROMPT_END && PROMPT_END.exec(text)) || [''])[0];
   const detectPrompt = E.console.detectPrompt || (() => null);
   // a note of the page in the console, as the engine writes one (a
@@ -398,6 +402,10 @@
   let rendering = 0;
   let lines = 0, chars = 0;
   let tail = '';                        // the end of the transcript, for prompt detection
+  // the class of what was emitted last; promptText: the prompt the
+  // engine wrote on PROMPT_FD since its last other output and state
+  // message (a prompt may come in pieces)
+  let lastCls = null, promptText = '';
 
   function countLines(s) {
     let n = 0;
@@ -405,9 +413,11 @@
     return n;
   }
 
-  // cls: 'out' (stdout), 'err', 'in' (echoed input), 'sys' (page notes)
+  // cls: 'out' (stdout), 'err', 'in' (echoed input), 'sys' (page notes),
+  // 'p' (the prompt, of an engine with PROMPT_FD)
   function emit(cls, text, fromWorker) {
     if (!text) return;
+    lastCls = cls;
     if (cls !== 'sys') tail = (tail + text).slice(-64);
     pendingChars += text.length;
     const last = pending[pending.length - 1];
@@ -455,11 +465,17 @@
     // (the text that says the interpreter is loading is no output)
     const lastText = pending.length ? pending[pending.length - 1].text
       : term.querySelector('.loading') ? '' : term.textContent;
+    // (an engine's prompt of its own is printed again after it)
+    const again = PROMPT_FD !== null && lastCls === 'p' && atPrompt();
     emit('sys', (lastText && !lastText.endsWith('\n') ? '\n' : '') + formatNote(text) + '\n');
+    if (again) showPrompt(lastPrompt);
   }
+  // a prompt the page prints again: as output, or the prompt's own
+  // class when the engine has PROMPT_FD
+  function showPrompt(text) { emit(PROMPT_FD === null ? 'out' : 'p', text, false); }
   // the prompt again, after output that came while the interpreter
   // waited at it
-  function reprompt() { emit('out', (tail.endsWith('\n') ? '' : '\n') + lastPrompt, false); }
+  function reprompt() { showPrompt((tail.endsWith('\n') ? '' : '\n') + lastPrompt); }
 
   function outNode(text) {
     // stdout, with the engine's prompts (promptSplit, whose one group
@@ -478,6 +494,33 @@
     return span;
   }
 
+  // the echoed input in the colors of the first language
+  // (highlightInput), plain when it cannot be
+  const HIGHLIGHT_IN = !!E.console.highlightInput && E.languages && E.languages[0] &&
+    typeof E.languages[0].highlight === 'function';
+  function inNode(text) {
+    const span = document.createElement('span');
+    span.className = 'in';
+    let pieces = null;
+    if (text.length <= 200000) {
+      try {
+        pieces = E.languages[0].highlight(text);
+        if (!Array.isArray(pieces) || pieces.map(p => p[1]).join('') !== text) pieces = null;
+      } catch (e) { pieces = null; }
+    }
+    if (!pieces) { span.textContent = text; return span; }
+    for (const [kind, t] of pieces) {
+      if (!t) continue;
+      if (kind && /^[a-z]+$/.test(kind)) {
+        const s = document.createElement('span');
+        s.className = 'syn-' + kind;
+        s.textContent = t;
+        span.appendChild(s);
+      } else span.appendChild(document.createTextNode(t));
+    }
+    return span;
+  }
+
   function render() {
     rendering = 0;
     if (!pending.length && !ackChars) return;
@@ -491,6 +534,7 @@
     for (const { cls, text } of pending) {
       let node;
       if (cls === 'out') node = outNode(text);
+      else if (cls === 'in' && HIGHLIGHT_IN) node = inNode(text);
       else {
         node = document.createElement('span');
         node.className = cls;
@@ -558,9 +602,10 @@
     term.textContent = '';
     lines = chars = 0;
     ack();
+    lastCls = null;
     if (atPrompt()) {
       tail = '';
-      emit('out', lastPrompt, false);
+      showPrompt(lastPrompt);
     }
   }
   // A page being hidden acks the output it has: no frame renders it now
@@ -589,7 +634,9 @@
   // promptUp: the interpreter waits at a prompt, and has had no input
   // since; lastPrompt: that prompt, printed again after the output that
   // comes there
-  let promptUp = false, lastPrompt = '';
+  // promptStatus: the status pill's [key, text] while it waits at that
+  // prompt, when detectPrompt gives one (a continuation line, say)
+  let promptUp = false, lastPrompt = '', promptStatus = null;
   const atPrompt = () => promptUp;
 
   function setStatus(key, text) {
@@ -600,7 +647,8 @@
     if (!alive) return;
     if (!ready) return setStatus('loading');
     switch (state) {
-    case WAITING:  return atPrompt() ? setStatus('ready') : setStatus('waiting', 'waiting for input');
+    case WAITING:  return atPrompt() ? (promptStatus ? setStatus(promptStatus[0], promptStatus[1]) : setStatus('ready'))
+                     : setStatus('waiting', 'waiting for input');
     case RUNNING:
     case BUSY:     return promptUp ? setStatus('running', 'running callback') : setStatus('running');
     case SLEEPING: return setStatus('sleeping');
@@ -609,11 +657,14 @@
     default:       return setStatus('loading');
     }
   }
-  // the controls of a lazy stream being printed
+  // the controls of a lazy stream being printed (a page whose engine
+  // prints no lazy streams has none)
+  const lazyButtons = { pause: $('lazy-pause'), next: $('lazy-next'), go: $('lazy-go') };
   function lazyControls() {
+    if (!lazyButtons.pause) return;
     const on = lazy && alive && !replay, paused = on && state === PAUSED;
-    $('lazy-pause').hidden = !on || paused;
-    $('lazy-next').hidden = $('lazy-go').hidden = !paused;
+    lazyButtons.pause.hidden = !on || paused;
+    lazyButtons.next.hidden = lazyButtons.go.hidden = !paused;
   }
   function lazyCommand(cmd) {
     if (!worker || !alive || !lazy || replay) return;
@@ -671,6 +722,8 @@
     alive = ready = false;
     state = null;
     promptUp = false;
+    promptStatus = null;
+    promptText = '';
     lazy = false;
     lazyControls();
     for (const r of reqs.values()) {
@@ -799,12 +852,19 @@
         // hidden, but acked (the worker pauses the interpreter above 1 MB
         // unacked)
         tail = (tail + m.text).slice(-64);
+        promptText = m.fd === PROMPT_FD ? promptText + m.text : '';
         // (output at the prompt, which it is still at: see reprompt)
         if (m.idle && promptUp && state === WAITING) tail = (tail + lastPrompt).slice(-64);
         worker.postMessage({ type: 'ack', bytes: m.text.length });
         if (m.fd === 2) { if (replay.i === 0) replay.startErr = true; else replay.curErr = true; }
         break;
       }
+      if (m.fd === PROMPT_FD) {          // the prompt, in pieces maybe
+        promptText += m.text;
+        emit('p', m.text, true);
+        break;
+      }
+      promptText = '';
       // output at the prompt (a callback's, a timer's) on a line of its own
       if (promptUp && promptEnds(tail) && !m.text.startsWith('\n')) emit('out', '\n', false);
       emit(m.fd === 2 ? 'err' : 'out', m.text, true);
@@ -814,8 +874,13 @@
       state = m.state;
       lazy = !!m.lazy;
       {                                 // at the prompt it just printed
-        const p = detectPrompt(m, tail);
-        if (p) { promptUp = p.up; lastPrompt = p.text; }
+        const p = detectPrompt(m, tail, promptText);
+        if (p) {
+          promptUp = p.up;
+          if (p.text != null) lastPrompt = p.text;
+          promptStatus = p.up && p.status ? p.status : null;
+        }
+        promptText = '';
       }
       lazyControls();
       if (state === WAITING && atPrompt() && ilog) ilog.prompt();
@@ -878,7 +943,7 @@
       consoleGen++;                     // its saved copy has more: ask before replacing it
       // (an interrupt at a fresh prompt prints nothing: show the prompt)
       const p = state === WAITING && (promptUp ? lastPrompt : promptOf(tail));
-      if (p) emit('out', p, false);
+      if (p) showPrompt(p);
       writeHome(r.home);
       setInputEnabled(true);
     }
@@ -911,7 +976,7 @@
   function sendEof() {
     if (!worker || !alive || replay) return;
     const atP = state === WAITING && atPrompt();
-    if (atP && !confirm('End session?')) return;
+    if (atP && !confirm(E.console.eofConfirm || 'End session?')) return;
     // An EOF may end the session: at a prompt, or one that waits in
     // stdin while the interpreter runs (or after an incomplete form)
     // until its reader gets it.  One that answers a read ends that read
@@ -1030,9 +1095,11 @@
 
   $('entry').addEventListener('submit', e => { e.preventDefault(); submit(); line.focus(); });
   $('stop').addEventListener('click', () => { stop(); if (!touch) line.focus(); });
-  $('lazy-pause').addEventListener('click', () => { lazyCommand(LAZY_PAUSE); if (!touch) line.focus(); });
-  $('lazy-next').addEventListener('click', () => { lazyCommand(LAZY_NEXT); if (!touch) line.focus(); });
-  $('lazy-go').addEventListener('click', () => { lazyCommand(LAZY_GO); if (!touch) line.focus(); });
+  if (lazyButtons.pause) {
+    lazyButtons.pause.addEventListener('click', () => { lazyCommand(LAZY_PAUSE); if (!touch) line.focus(); });
+    lazyButtons.next.addEventListener('click', () => { lazyCommand(LAZY_NEXT); if (!touch) line.focus(); });
+    lazyButtons.go.addEventListener('click', () => { lazyCommand(LAZY_GO); if (!touch) line.focus(); });
+  }
   $('restart').addEventListener('click', restart);
   $('notice-restart').addEventListener('click', () => { restart(); });
   $('clear').addEventListener('click', () => { clearTerm(); consoleGen++; if (!touch && !line.disabled) line.focus(); });
@@ -1127,7 +1194,16 @@
     if (!document.querySelector('input[name="arch"]:checked')) $('set-arch-auto').checked = true;
     archShown = document.querySelector('input[name="arch"]:checked').value;
     archSetting();
+    dlg.returnValue = '';               // (not the last time's: Escape closes with none)
     dlg.showModal();
+  });
+  // Enter in a field saves: implicit submission would use the form's
+  // first submit button, which is Cancel.  requestSubmit keeps the
+  // constraint validation of the Save button.
+  $('settings-form').addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.isComposing || e.target.tagName !== 'INPUT') return;
+    e.preventDefault();
+    $('settings-form').requestSubmit(dlg.querySelector('button[value="save"]'));
   });
   // (a page without packages has no button for them)
   const setPackages = $('set-packages');
@@ -1168,8 +1244,15 @@
 
   // ---- tabs
 
-  // in DOM order: REPL (consoleTab), Notebook (notebook.js), Compile to C
+  // in DOM order: REPL (consoleTab), Notebook (notebook.js), Compile to C.
+  // An engine that remembers the tab (rememberTab) stores it, keeps
+  // #notebook in the URL while the Notebook tab shows (a link to it opens
+  // it), and starts on the tab of the URL, else on the one used last;
+  // the first ID:tab event then waits for the scripts after this one
+  // (notebook.js), which listen for it.
   const tabs = [...document.querySelectorAll('[role="tablist"] [role="tab"]')];
+  const REMEMBER_TAB = !!E.console.rememberTab;
+  let tabEvents = !REMEMBER_TAB;
   function selectTab(tab, focus) {
     for (const t of tabs) {
       const on = t === tab;
@@ -1182,8 +1265,16 @@
     if ($('nb-toolbar')) $('nb-toolbar').hidden = !nb;
     $('toolbar').style.visibility = tab === consoleTab ? '' : 'hidden';
     statusPill.style.visibility = nb ? 'hidden' : '';   // the notebook has its own
+    if (REMEMBER_TAB) {
+      store.set('tab', nb ? 'notebook' : tab === consoleTab ? 'console' : tab.id);
+      try {
+        const want = nb ? '#notebook' : '';
+        if (location.hash !== want)
+          window.history.replaceState(window.history.state, '', location.pathname + location.search + want);
+      } catch (e) { /* a sandboxed page: never mind */ }
+    }
     if (focus) tab.focus();
-    document.dispatchEvent(new CustomEvent(E.id + ':tab', { detail: { id: tab.id } }));
+    if (tabEvents) document.dispatchEvent(new CustomEvent(E.id + ':tab', { detail: { id: tab.id } }));
     if (tab === consoleTab) {
       render();
       term.scrollTop = term.scrollHeight;
@@ -1203,6 +1294,21 @@
       if (j !== null) { e.preventDefault(); selectTab(tabs[j], true); }
     });
   }
+  if (REMEMBER_TAB && $('tab-notebook')) {
+    addEventListener('hashchange', () => {
+      const t = location.hash === '#notebook' ? $('tab-notebook') : consoleTab;
+      if (t.getAttribute('aria-selected') !== 'true') selectTab(t);
+    });
+    selectTab(location.hash === '#notebook' || (location.hash !== '#console' && store.get('tab', '') === 'notebook')
+      ? $('tab-notebook') : consoleTab);
+    const startTabEvents = () => {
+      tabEvents = true;
+      const t = tabs.find(x => x.getAttribute('aria-selected') === 'true');
+      document.dispatchEvent(new CustomEvent(E.id + ':tab', { detail: { id: t.id } }));
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startTabEvents);
+    else setTimeout(startTabEvents);
+  } else tabEvents = true;
 
   // ---- Compile to C
 
@@ -1542,7 +1648,7 @@
          (r.skipped ? '; skipped ' + r.skipped + ' that had not finished or were stopped' : '') +
          (r.startErr ? '; ' + (INIT_FILE || 'its start') + ' wrote errors' : ''));
     const p = promptUp ? lastPrompt : promptOf(tail);
-    if (p) emit('out', p, false);
+    if (p) showPrompt(p);
     else note(NOUN + ' is waiting for more input');
     writeHome(r.home);
     setInputEnabled(true);

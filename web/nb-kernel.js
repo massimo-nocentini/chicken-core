@@ -105,9 +105,11 @@
  * by rid.  A display or clear event reaches the current cell only when
  * the rid is its own and its start came, or the cell of the innermost
  * attributed call running (below) when the rid is that call's; a
- * display of a null rid (the startup's) is logged, and any other is a
- * protocol error.  A lazy event reaches only the current cell, when the
- * rid is its own and its start came, and is a protocol error otherwise
+ * display of a null rid or of rid 0 (the startup's) is logged, and any
+ * other is a protocol error.  Output of the worker on a descriptor
+ * other than 1, 2 (stdout, stderr) and 3 (the events) is dropped.  A
+ * lazy event reaches only the current cell, when the rid is its own
+ * and its start came, and is a protocol error otherwise
  * (a callback's too).  A done of another rid than the current cell's
  * is logged and ignored: it does not end the cell.  What the client
  * logs of an event is clipped to 200 characters.
@@ -293,7 +295,8 @@
       showInput(cur, false);
       const ev = { type: 'done', status: String(fields.status), count: cur.count, ms: null,
                    wallMs: Math.round(now() - cur.t0), values: null, error: null };
-      if (isCount(fields.ms)) ev.ms = fields.ms;
+      // (the kernel's time of the cell, in ms: whole, or not)
+      if (typeof fields.ms === 'number' && isFinite(fields.ms) && fields.ms >= 0) ev.ms = fields.ms;
       if (Array.isArray(fields.values)) ev.values = fields.values.map(String);
       if (fields.error && typeof fields.error === 'object') ev.error = fields.error;
       // (the engine's own fields come after these, which they never replace)
@@ -409,7 +412,9 @@
       case 'ready': ready = true; break;
       case 'output':
         if (m.fd === 3) events(m.text);
-        else {
+        // (an engine may write elsewhere, its prompt say, which is no
+        // output of a cell's)
+        else if (m.fd === 1 || m.fd === 2) {
           const name = m.fd === 2 ? 'stderr' : 'stdout', top = frames[frames.length - 1];
           if (top) {
             if (top.cellId != null) onCell(top.cellId, { type: 'stream', name, text: m.text, async: true });
@@ -527,7 +532,7 @@
           finish({ status: 'error', error: noErrorResult() }, true);
         }
         hello = true;
-        info = { proto: ev.proto, version: ev.version };
+        info = { proto: ev.proto, version: ev.version, arch: ev.arch == null ? null : clip(String(ev.arch), 40) };
         setState('idle');
         settleStart();
         pump();
@@ -549,7 +554,7 @@
           else if (ev.ev !== 'clear') logDisplay(ev);
         } else if (ofCurrent(ev)) {
           onCell(current.cellId, ev.ev === 'clear' ? { type: 'clear' } : display(ev));
-        } else if (ev.rid == null) {    // the startup's: no cell to show it in
+        } else if (ev.rid == null || ev.rid === 0) {    // the startup's: no cell to show it in
           if (ev.ev !== 'clear') logDisplay(ev);
         } else if (!current) {
           log('protocol', ev.ev + ' outside a cell' + (ev.mime != null ? ' (' + clip(String(ev.mime), 100) + ')' : ''));

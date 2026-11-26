@@ -28,9 +28,9 @@
 // The page's scripts that every engine's page shares (SHARED: those of
 // web/ and web/opt/) know the engine only through its engine-page.js
 // (WasmWeb.plugin) and the languages it gives: this reads them, code,
-// strings and comments, for the words that are CHICKEN's (TOKENS), the
-// engine they were written for, and fails on each one ALLOW does not
-// let through.  ALLOW is what stays for now, each entry saying why; an
+// strings and comments, for the words that are an engine's (TOKENS:
+// CHICKEN's, the engine they were written for, and Lua's), and fails on
+// each one ALLOW does not let through.  ALLOW is what stays for now, each entry saying why; an
 // entry that lets nothing through fails too, so that the list only
 // shrinks.  The words are found in the tokens of js-lexer.js, which
 // tell a comment and a string from code.  Arguments are ignored.
@@ -82,6 +82,12 @@ const TOKENS = [
   // starts so, after a + too (ALLOW lets through the rest of a
   // sentence), but not the "; " of a join
   { name: 'note', strings: true, re: /(?:^|\\n|\n); / },
+
+  // What is Lua's: its name (also of LUA_INIT, of its .lua files, of
+  // its globals), and a text that starts with "-- ", a comment of
+  // Lua's, as its notes are
+  { name: 'lua', re: /\blua/gi },
+  { name: 'lua-note', strings: true, re: /(?:^|\\n|\n)-- / },
 ];
 
 // The old global names of the modules and of the page's objects, kept
@@ -208,6 +214,10 @@ check('the tokens', () => {
      ['note:string', 'note:string', 'note:string', 'note:string'], 'notes inside texts');
   // right after a ${…}, which ends a template's first token
   eq(words('t = `a ${p}\\n; x`; u = `${p}; y`;\n'), ['note:string', 'note:string'], 'notes after a placeholder');
+  // Lua's: its name, LUA_INIT, a .lua file, a note; not "evaluate", nor
+  // a "-- " inside a text
+  eq(words('// Lua, LUA_INIT, x.lua, evaluate\nn = \'-- a\'; m = \'a -- b\';\n'),
+     ['lua:comment', 'lua:comment', 'lua:comment', 'lua-note:string'], 'lua');
   // not CHICKEN's: a color scheme, a word that has csi or egg in it,
   // a "; " inside a string, a join
   eq(words('// color-scheme, the color scheme, scheduled, csignal, legacy, ;; %% x; y\n' +
